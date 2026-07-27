@@ -19,6 +19,7 @@ All notable changes to `homebridge-config-ui-x` will be documented in this file.
 - feat(plugins): hide the hap options on child bridges for matter-only plugins (#3975)
 - fix(plugins): keep the running homebridge version when a second install is found (#2897)
 - chore(ui): remove beta badges from graduated features
+- fix(plugins): keep the matter options visible on child bridges for matter-only plugins (#3975)
 
 ### Other Changes
 
