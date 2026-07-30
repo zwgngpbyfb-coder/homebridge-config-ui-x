@@ -2,7 +2,7 @@
   "name": "homebridge-config-ui-x",
   "displayName": "Homebridge UI",
   "type": "module",
-  "version": "5.27.0",
+  "version": "6.0.1",
   "description": "A web based management, configuration and control platform for Homebridge.",
   "author": "oznu <dev@oz.nu>",
   "license": "MIT",
@@ -85,7 +85,6 @@
     "@fastify/multipart": "10.1.0",
     "@fastify/static": "10.1.2",
     "@homebridge/hap-client": "5.1.1",
-    "@homebridge/node-pty-prebuilt-multiarch": "0.14.1",
     "@nestjs/axios": "4.0.1",
     "@nestjs/common": "11.1.28",
     "@nestjs/core": "11.1.28",
@@ -95,6 +94,7 @@
     "@nestjs/platform-socket.io": "11.1.28",
     "@nestjs/swagger": "11.4.6",
     "@nestjs/websockets": "11.1.28",
+    "@northernman54/node-pty": "^1.2.0-beta.4",
     "axios": "1.18.1",
     "bash-color": "0.0.4",
     "bonjour-service": "1.4.4",
@@ -220,6 +220,6 @@
     "fsevents@2.3.3": true,
     "@nestjs/core": false,
     "@scarf/scarf": false,
-    "@homebridge/node-pty-prebuilt-multiarch@0.14.1": true
+    "@northernman54/node-pty@1.2.0-beta.4": true
   }
 }

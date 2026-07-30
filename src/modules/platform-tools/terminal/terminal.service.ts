@@ -1,4 +1,4 @@
-import type { IPty } from '@homebridge/node-pty-prebuilt-multiarch'
+import type { IPty } from '@northernman54/node-pty'
 
 import type { TermSize, WsEventEmitter } from './terminal.interfaces.js'
 

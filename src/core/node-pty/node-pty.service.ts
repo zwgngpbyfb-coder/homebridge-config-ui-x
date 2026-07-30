@@ -1,4 +1,4 @@
-import { spawn } from '@homebridge/node-pty-prebuilt-multiarch'
+import { spawn } from '@northernman54/node-pty'
 import { Injectable } from '@nestjs/common'
 
 @Injectable()

@@ -14,7 +14,7 @@ const __dirname = dirname(__filename)
 const logger = new Logger()
 
 function tryRebuildNodePtyModule() {
-  const modulePath = dirname(dirname(require.resolve('@homebridge/node-pty-prebuilt-multiarch')))
+  const modulePath = dirname(dirname(require.resolve('@northernman54/node-pty')))
 
   logger.warn('[node-pty] Trying to rebuild automatically...')
   logger.warn(`[node-pty] Path: ${modulePath}.`)
@@ -41,7 +41,7 @@ function tryRebuildNodePtyModule() {
 function main() {
   // check if node-pty is built correctly
   try {
-    require('@homebridge/node-pty-prebuilt-multiarch')
+    require('@northernman54/node-pty')
   } catch (e) {
     logger.error(e)
     logger.error(`[node-pty] Node.js ${process.version}.`)
