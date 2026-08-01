@@ -1,3 +1,10 @@
+// Static assets
+// Content-hashed Angular build output: an 8-char base64url hash before the
+// extension (chunk-B3-qTyJy.js, styles-PEDBJHIE.css, chunk--1gmbzpq.js,
+// media/fa-solid-900-7ICWWULB.woff2). Used to decide which files get
+// immutable long-lived cache headers.
+export const RE_HASHED_ASSET = /-[\w-]{8}\.(?:js|css|woff2?|ttf|eot|svg)$/i
+
 // Character / string manipulation
 export const RE_COLON = /:/g
 export const RE_CHAR_PAIRS = /.{1,2}/g
@@ -21,6 +28,10 @@ export const RE_DEV_SERVER_ORIGIN = /^https?:\/\/[^:]+:(?:4200|8080)$/
 // Homebridge service
 export const RE_SERVICE_NAME = /^[a-z0-9-]+$/i
 
+// POSIX OS username — used to validate `--user` before interpolating into
+// sudoers entries / service files. Matches `useradd` / Linux NAME_REGEX.
+export const RE_OS_USERNAME = /^[a-z_][a-z0-9_-]*\$?$/
+
 // npm package parsing
 export const RE_SCOPED = /^(@[^/]+\/[^@/]+)(?:@([^/]+))?(\/.*)?$/
 export const RE_NON_SCOPED = /^([^@/]+)(?:@([^/]+))?(\/.*)?$/
@@ -38,6 +49,7 @@ export const RE_HEX_ANY = /^[a-f0-9]+$/i
 export const RE_ACCESSORY_INFO_FILE = /AccessoryInfo\.([A-Fa-f0-9]+)\.json$/
 export const RE_CACHED_ACCESSORIES_EXACT = /^cachedAccessories\.([A-F,0-9]+)$/
 export const RE_CACHED_ACCESSORIES = /cachedAccessories\.([A-F,0-9]+)/
+export const RE_EXTERNAL_ACCESSORIES_EXACT = /^externalAccessories\.([A-F,0-9]+)$/
 
 // Homebridge bridge config
 export const RE_PIN = /^\d{3}-\d{2}-\d{3}$/
@@ -65,6 +77,28 @@ export const RE_STABLE_DATE = /^\d{4}-\d{2}-\d{2}$/
 // eslint-disable-next-line no-control-regex
 export const RE_ANSI_COLOUR = /\x1B\[(\d{1,3}(;\d{1,2})?)?[mGK]/g
 
+// Log lines written by the hb-service supervisor, which carry level tags in
+// the form `[HB Supervisor]<ansi reset> [LEVEL] message`. Scoped to the
+// `[HB Supervisor]` marker so Homebridge core and plugin output is untouched.
+// eslint-disable-next-line no-control-regex
+export const RE_SUPERVISOR_DEBUG_LINE = /^.*\[HB Supervisor\](?:\x1B\[\d+m)?\s*\[DEBUG\].*(?:\r?\n\r?|$)/gm
+// eslint-disable-next-line no-control-regex
+export const RE_SUPERVISOR_LEVEL_TAG = /(\[HB Supervisor\](?:\x1B\[\d+m)?\s*)\[(INFO|SUCCESS|ERROR|WARN|DEBUG|VERBOSE)\]\s*([^\r\n]*)/g
+
 // Security
 export const RE_PATH_TRAVERSAL = /^(\.\.(\/|\\|$))+/
 export const RE_STATIC_ASSET_EXT = /^.*\.(?:jpe?g|gif|png|svg|ttf|woff2|css)$/i
+
+// Allowlist for user-configured host / Homebridge restart and shutdown
+// commands (`ui.restart`, `ui.linux.restart`, `ui.linux.shutdown`).
+//
+// Matches an optional `sudo` with simple flags (`-n`, `-E`, `-nE`, ...)
+// followed by one of a small fixed set of trusted binaries
+// (systemctl/service/shutdown/reboot/poweroff/halt/init), then zero or
+// more space-separated arguments composed only of alphanumerics, dot,
+// underscore, slash, dash, colon, equals. No shell metacharacters
+// (`;`, `&`, `|`, `$`, `()`, backtick, redirects, quotes) — those
+// would let an admin who can edit config.json inject arbitrary shell
+// commands. Docker-mode `ui.restart` is set by the loader (not via
+// the save endpoint), so it intentionally bypasses this allowlist.
+export const RE_SAFE_RESTART_CMD = /^(?:sudo(?:\s+-[a-zA-Z]+)*\s+)?(?:systemctl|service|shutdown|reboot|poweroff|halt|init)(?:\s+[\w./:=-]+)*\s*$/

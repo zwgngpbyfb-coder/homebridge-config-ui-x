@@ -46,6 +46,7 @@ export class PluginLogsComponent implements OnInit, OnDestroy {
   // Public properties (from injected data)
   public plugin = this.modalData.plugin
   public childBridges: ChildBridge[] = this.modalData.childBridges ?? []
+  private editorContext = this.modalData.editorContext
 
   // Signals
   public readonly midAction = signal(false)
@@ -69,6 +70,22 @@ export class PluginLogsComponent implements OnInit, OnDestroy {
 
   onWindowResize(): void {
     this.resizeEvent.next(undefined)
+  }
+
+  private patchXtermLiveRegion(): void {
+    const host = this.termTarget()?.nativeElement as HTMLElement | undefined
+    if (!host) {
+      return
+    }
+
+    const live = host.querySelector('[aria-live]') as HTMLElement | null
+    if (!live) {
+      return
+    }
+
+    live.setAttribute('role', 'status')
+    live.setAttribute('aria-live', 'polite')
+    live.setAttribute('aria-atomic', 'true')
   }
 
   // Public methods
@@ -171,12 +188,16 @@ export class PluginLogsComponent implements OnInit, OnDestroy {
       return
     }
     try {
-      const result = await this.$api.get(`/config-editor/plugin/${encodeURIComponent(this.plugin.name)}`)
+      const result: any[] = this.editorContext?.config
+        ?? await this.$api.get(`/config-editor/plugin/${encodeURIComponent(this.plugin.name)}`)
       if (!this.plugin) {
         return
       }
       this.pluginAlias = this.plugin.name === 'homebridge-config-ui-x' ? 'Homebridge UI' : (result[0]?.name || this.plugin.name)
-      this.$log.startTerminal(this.termTarget()!, this.$settings.getTerminalOptions(), this.resizeEvent, this.pluginAlias)
+      // Plugin logs are read-only — disable stdin so the xterm textarea is not a tab stop
+      this.$log.startTerminal(this.termTarget()!, this.$settings.getTerminalOptions({ disableStdin: true }), this.resizeEvent, this.pluginAlias)
+      // Configure xterm's screen-reader live region for log announcements
+      requestAnimationFrame(() => this.patchXtermLiveRegion())
     } catch (error) {
       console.error(error)
       const message = error instanceof Error ? (error as any).error?.message || error.message : this.$translate.instant('toast.title_error')

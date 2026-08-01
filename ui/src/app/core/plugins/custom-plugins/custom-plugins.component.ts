@@ -8,10 +8,12 @@ import { ToastrService } from 'ngx-toastr'
 import { Subject } from 'rxjs'
 import { debounceTime, skip } from 'rxjs/operators'
 
+import { CachedAccessoriesCacheService } from '@/app/core/caching/cached-accessories-cache.service'
 import { ApiService } from '@/app/core/communication/api.service'
 import { IoNamespace, WsService } from '@/app/core/communication/ws.service'
 import { SchemaFormComponent } from '@/app/core/components/schema-form/schema-form.component'
 import { CUSTOM_PLUGINS_MODAL_DATA } from '@/app/core/modal-data-tokens'
+import { ChildBridge } from '@/app/core/plugins/manage-plugins.interfaces'
 import { ManagePluginsService } from '@/app/core/plugins/manage-plugins.service'
 import { SettingsService } from '@/app/core/ui/settings.service'
 import { ChildBridgesService } from '@/app/core/utilities/child-bridges.service'
@@ -33,6 +35,7 @@ import { environment } from '@/environments/environment'
 export class CustomPluginsComponent implements OnInit, OnDestroy {
   // 1. Injected Dependencies
   private $activeModal = inject(NgbActiveModal)
+  private $accessoryCache = inject(CachedAccessoriesCacheService)
   private $api = inject(ApiService)
   private $cb = inject(ChildBridgesService)
   private $plugin = inject(ManagePluginsService)
@@ -129,6 +132,16 @@ export class CustomPluginsComponent implements OnInit, OnDestroy {
   public ngOnDestroy(): void {
     window.removeEventListener('message', this.handleMessage)
 
+    // Remove socket event listeners before ending the connection. The socket
+    // is cached by WsService and outlives this modal — any listener left
+    // behind would post to this instance's destroyed iframe the next time
+    // the custom UI is opened (#2873).
+    if (this.io?.socket) {
+      this.io.socket.removeAllListeners('response')
+      this.io.socket.removeAllListeners('stream')
+      this.io.socket.removeAllListeners('ready')
+    }
+
     if (this.io) {
       this.io.end?.()
     }
@@ -151,15 +164,19 @@ export class CustomPluginsComponent implements OnInit, OnDestroy {
     this.formValid.set(isValid)
   }
 
-  public async savePluginConfig(exit = false): Promise<void> {
+  public async savePluginConfig(exit = false): Promise<boolean> {
     const plugin = this.plugin
     if (!plugin) {
-      return
+      return false
     }
 
     this.saveInProgress.set(true)
     try {
-      const newConfig = await this.$api.post(`/config-editor/plugin/${encodeURIComponent(plugin.name)}`, this.pluginConfig)
+      const response = await this.$api.post<{ config: any[], affectedBridges: ChildBridge[] }>(
+        `/config-editor/plugin/${encodeURIComponent(plugin.name)}?include=restart-info`,
+        this.pluginConfig,
+      )
+      const newConfig = response.config
       this.saveInProgress.set(false)
 
       if (exit) {
@@ -169,17 +186,21 @@ export class CustomPluginsComponent implements OnInit, OnDestroy {
           // Close the modal and open the child bridge setup modal
           this.$activeModal.close()
           void this.$plugin.bridgeSettings(plugin, true)
-          return
+          return true
         }
 
-        // This will show the child bridge restart modal if needed, otherwise the full restart homebridge modal
+        // This will show the child bridge restart modal if needed, otherwise the full restart homebridge modal.
+        // Phase 7: affected bridges arrive inline on the save response so we
+        // skip the follow-up /status/homebridge/child-bridges fetch.
         this.$activeModal.close()
-        await this.$cb.openCorrectRestartModalForPlugin(plugin.name)
+        this.$cb.openCorrectRestartModalWithBridges(response.affectedBridges)
       }
+      return true
     } catch (error) {
       console.error(error)
       this.$toastr.error(this.$translate.instant('config.failed_to_save_config'), this.$translate.instant('toast.title_error'))
       this.saveInProgress.set(false)
+      return false
     }
   }
 
@@ -196,14 +217,17 @@ export class CustomPluginsComponent implements OnInit, OnDestroy {
 
     this.io.socket.emit('start', plugin.name)
 
+    // The iframe is only assigned once the socket reports 'ready' (loadUi),
+    // and its contentWindow is nulled when the modal is torn down, so guard
+    // both dereferences.
     this.io.socket.on('response', (data) => {
       data.action = 'response'
-      this.iframe.contentWindow!.postMessage(data, environment.api.origin)
+      this.iframe?.contentWindow?.postMessage(data, environment.api.origin)
     })
 
     this.io.socket.on('stream', (data) => {
       data.action = 'stream'
-      this.iframe.contentWindow!.postMessage(data, environment.api.origin)
+      this.iframe?.contentWindow?.postMessage(data, environment.api.origin)
     })
 
     this.io.socket.on('ready', () => {
@@ -246,7 +270,16 @@ export class CustomPluginsComponent implements OnInit, OnDestroy {
           break
         }
         case 'config.save': {
-          this.requestResponse(e, this.savePluginConfig())
+          // Respond only after the save settles, and never with the Promise
+          // itself — postMessage structured-clones its payload, and a Promise
+          // throws DataCloneError, silently dropping the ack (#2869).
+          void this.savePluginConfig().then((success) => {
+            if (success) {
+              this.requestResponse(e, this.getConfigBlocks())
+            } else {
+              this.requestResponse(e, { message: this.$translate.instant('config.failed_to_save_config') }, false)
+            }
+          })
           break
         }
         case 'config.update': {
@@ -292,8 +325,19 @@ export class CustomPluginsComponent implements OnInit, OnDestroy {
           break
         }
         case 'i18n.translations': {
-          // eslint-disable-next-line ts/no-require-imports
-          this.requestResponse(e, require(`../../../../i18n/${this.$translate.getCurrentLang()}.json`))
+          // Synchronous require() — webpack throws when the requested
+          // locale file doesn't exist (unknown user language, mistyped
+          // setting). Without the try/catch the whole modal blows up
+          // instead of degrading to the English baseline.
+          let translations: unknown
+          try {
+            // eslint-disable-next-line ts/no-require-imports
+            translations = require(`../../../../i18n/${this.$translate.getCurrentLang()}.json`)
+          } catch {
+            // eslint-disable-next-line ts/no-require-imports
+            translations = require('../../../../i18n/en.json')
+          }
+          this.requestResponse(e, translations)
           break
         }
         case 'close': {
@@ -551,8 +595,8 @@ export class CustomPluginsComponent implements OnInit, OnDestroy {
     }
 
     try {
-      const cachedAccessories = await this.$api.get('/server/cached-accessories')
-      return this.requestResponse(event, (cachedAccessories as { plugin: string }[]).filter(x => x.plugin === plugin.name))
+      const cachedAccessories = await this.$accessoryCache.getHap<{ plugin: string }[]>()
+      return this.requestResponse(event, cachedAccessories.filter(x => x.plugin === plugin.name))
     } catch (error) {
       console.error('Failed to get cached accessories:', error)
       this.$toastr.error(this.$translate.instant('toast.title_error'))
@@ -569,8 +613,8 @@ export class CustomPluginsComponent implements OnInit, OnDestroy {
     }
 
     try {
-      const cachedMatterAccessories = await this.$api.get('/server/matter-accessories')
-      return this.requestResponse(event, (cachedMatterAccessories as { plugin: string }[]).filter(x => x.plugin === plugin.name))
+      const cachedMatterAccessories = await this.$accessoryCache.getMatter<{ plugin: string }[]>()
+      return this.requestResponse(event, cachedMatterAccessories.filter(x => x.plugin === plugin.name))
     } catch (error) {
       console.error('Failed to get cached Matter accessories:', error)
       this.$toastr.error(this.$translate.instant('toast.title_error'))

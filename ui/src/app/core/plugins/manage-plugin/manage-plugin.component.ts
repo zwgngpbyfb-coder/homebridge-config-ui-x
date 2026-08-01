@@ -13,18 +13,20 @@ import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import { Terminal } from '@xterm/xterm'
 import { saveAs } from 'file-saver'
-import { NgxMdModule } from 'ngx-md'
 import { ToastrService } from 'ngx-toastr'
 
+import { PluginsCacheService } from '@/app/core/caching/plugins-cache.service'
 import { ApiService } from '@/app/core/communication/api.service'
 import { IoNamespace, WsService } from '@/app/core/communication/ws.service'
+import { MarkdownComponent } from '@/app/core/components/markdown/markdown.component'
 import { RestartHomebridgeComponent } from '@/app/core/components/restart-homebridge/restart-homebridge.component'
-import { PluginsMarkdownDirective } from '@/app/core/directives/plugins.markdown.directive'
 import { HB_V2_MODAL_DATA, MANAGE_PLUGIN_MODAL_DATA, MANAGE_VERSION_MODAL_DATA, PLUGIN_LOGS_MODAL_DATA } from '@/app/core/modal-data-tokens'
 import { ChildBridge } from '@/app/core/plugins/manage-plugins.interfaces'
 import { ManageVersionComponent } from '@/app/core/plugins/manage-version/manage-version.component'
 import { PluginLogsComponent } from '@/app/core/plugins/plugin-logs/plugin-logs.component'
 import { SettingsService } from '@/app/core/ui/settings.service'
+import { ChildBridgesService } from '@/app/core/utilities/child-bridges.service'
+import { HttpErrorService } from '@/app/core/utilities/http-error.service'
 import { BackupService } from '@/app/modules/settings/backup/backup.service'
 import { HbV2ModalComponent } from '@/app/modules/status/widgets/update-info-widget/hb-v2-modal/hb-v2-modal.component'
 
@@ -36,8 +38,7 @@ const RE_STARTS_WITH_DIGIT = /^\d/
 @Component({
   selector: 'app-manage-plugin',
   imports: [
-    NgxMdModule,
-    PluginsMarkdownDirective,
+    MarkdownComponent,
     TranslatePipe,
     NgbNavOutlet,
     NgbNav,
@@ -56,7 +57,10 @@ export class ManagePluginComponent implements OnInit, OnDestroy {
   private $activeModal = inject(NgbActiveModal)
   private $api = inject(ApiService)
   private $backup = inject(BackupService)
+  private $childBridges = inject(ChildBridgesService)
+  private $errors = inject(HttpErrorService)
   private $modal = inject(NgbModal)
+  private $pluginsCache = inject(PluginsCacheService)
   private $router = inject(Router)
   private $settings = inject(SettingsService)
   private $toastr = inject(ToastrService)
@@ -108,6 +112,13 @@ export class ManagePluginComponent implements OnInit, OnDestroy {
   public readonly iconCoffee = '<i class="fas fa-coffee pink-text"></i>'
   public readonly iconHeart = '<i class="fas fa-heart pink-text"></i>'
 
+  // Curated screen-reader announcements for the install/uninstall/update flow.
+  // The xterm output is too noisy for SRs (per-line live region with ANSI noise),
+  // so we mute it briefly with terminalAriaHidden while we announce the action.
+  public readonly actionLiveMessage = signal('')
+  public readonly terminalAriaHidden = signal(false)
+  private restoreTerminalTimer: ReturnType<typeof setTimeout> | null = null
+
   // Private properties
   private io!: IoNamespace
   private toastSuccess!: string
@@ -125,6 +136,55 @@ export class ManagePluginComponent implements OnInit, OnDestroy {
     this.term = new Terminal(this.$settings.getTerminalOptions({ disableStdin: true }))
     this.term.loadAddon(this.fitAddon)
     this.term.loadAddon(this.webLinksAddon)
+  }
+
+  private speakAction(messageKey: string, suppressTerminalMs = 2000): void {
+    this.terminalAriaHidden.set(true)
+    // Clear-then-set so consecutive messages re-trigger the aria-live announcement
+    this.actionLiveMessage.set('')
+    setTimeout(() => {
+      this.actionLiveMessage.set(
+        this.$translate.instant(messageKey, { pluginName: this.pluginDisplayName || this.pluginName }),
+      )
+    }, 0)
+
+    if (this.restoreTerminalTimer) {
+      clearTimeout(this.restoreTerminalTimer)
+    }
+    this.restoreTerminalTimer = setTimeout(() => {
+      this.terminalAriaHidden.set(false)
+    }, suppressTerminalMs)
+  }
+
+  private applyXtermA11yPatches(): void {
+    const host = this.termTarget as HTMLElement | undefined
+    if (!host) {
+      return
+    }
+
+    const xtermRoot = host.querySelector('.xterm') as HTMLElement | null
+    if (!xtermRoot) {
+      return
+    }
+
+    // The xterm textarea is for stdin which this terminal does not use
+    const ta = xtermRoot.querySelector('textarea') as HTMLTextAreaElement | null
+    if (ta) {
+      ta.disabled = true
+      ta.setAttribute('aria-hidden', 'true')
+      ta.setAttribute('tabindex', '-1')
+      ta.setAttribute('readonly', 'true')
+      if (document.activeElement === ta) {
+        ta.blur()
+      }
+    }
+
+    // Silence xterm's per-line live region — speakAction() drives announcements instead
+    const lives = Array.from(xtermRoot.querySelectorAll('[aria-live]')) as HTMLElement[]
+    for (const el of lives) {
+      el.setAttribute('aria-live', 'off')
+      el.setAttribute('aria-atomic', 'false')
+    }
   }
 
   // Lifecycle hooks
@@ -145,6 +205,8 @@ export class ManagePluginComponent implements OnInit, OnDestroy {
 
     this.io.socket.on('stdout', (data: string | Uint8Array) => {
       this.term.write(data)
+      // xterm recreates the textarea/live-region as it renders, so re-patch on every write
+      this.applyXtermA11yPatches()
       const dataCleaned = data
         .toString()
         .replace(RE_ANSI, '')
@@ -154,12 +216,19 @@ export class ManagePluginComponent implements OnInit, OnDestroy {
       }
     })
 
+    // Initial patches — xterm's internal accessibility DOM is created lazily
+    this.applyXtermA11yPatches()
+    setTimeout(() => this.applyXtermA11yPatches(), 0)
+    setTimeout(() => this.applyXtermA11yPatches(), 50)
+    setTimeout(() => this.applyXtermA11yPatches(), 250)
+
     this.toastSuccess = this.$translate.instant('toast.title_success')
 
     this.onlineUpdateOk.set(!(['homebridge', 'homebridge-config-ui-x'].includes(this.pluginName) && this.$settings.env.platform === 'win32'))
 
     switch (this.action) {
       case 'Install':
+        this.speakAction('plugins.a11y.installing', 4000)
         void this.install()
         if (this.targetVersion === this.installedVersion) {
           this.presentTenseVerb.set(this.$translate.instant('plugins.manage.reinstall'))
@@ -170,6 +239,7 @@ export class ManagePluginComponent implements OnInit, OnDestroy {
         }
         break
       case 'Uninstall':
+        this.speakAction('plugins.a11y.uninstalling', 4000)
         this.uninstall()
         this.presentTenseVerb.set(this.$translate.instant('plugins.manage.uninstall'))
         this.pastTenseVerb.set(this.$translate.instant('plugins.manage.uninstalled'))
@@ -227,6 +297,10 @@ export class ManagePluginComponent implements OnInit, OnDestroy {
   }
 
   public ngOnDestroy(): void {
+    if (this.restoreTerminalTimer) {
+      clearTimeout(this.restoreTerminalTimer)
+      this.restoreTerminalTimer = null
+    }
     this.io.end?.()
   }
 
@@ -246,6 +320,8 @@ export class ManagePluginComponent implements OnInit, OnDestroy {
       void this.upgradeHomebridge()
       return
     }
+
+    this.speakAction('plugins.a11y.updating', 4000)
 
     this.io.request('update', {
       name: this.pluginName,
@@ -271,6 +347,11 @@ export class ManagePluginComponent implements OnInit, OnDestroy {
             console.error(error)
           }
 
+          // Invalidate caches BEFORE notifying the plugins page so the new
+          // version metadata flows through on the same refresh cycle.
+          this.$pluginsCache.invalidate()
+          this.$childBridges.invalidate()
+
           // Trigger refresh of the plugin list in the background
           const refreshFn = this.onRefreshPluginList
           if (refreshFn) {
@@ -280,13 +361,14 @@ export class ManagePluginComponent implements OnInit, OnDestroy {
           // If plugin is not configured and has no child bridges, no restart needed
           if (!this.isConfigured() && this.childBridges().length === 0) {
             this.$toastr.success(
-              `${this.pastTenseVerb()} ${this.pluginName}`,
+              this.$translate.instant('plugins.manage.toast_success', { verb: this.pastTenseVerb(), name: this.pluginName }),
               this.toastSuccess,
             )
             this.$activeModal.close()
             void this.$router.navigate(['/plugins'])
           } else {
             // Plugin is configured or has child bridges, show restart UI
+            this.speakAction('plugins.a11y.updated_restart', 3000)
             this.actionComplete.set(true)
             this.justUpdatedPlugin.set(true)
             void this.$router.navigate(['/plugins'])
@@ -294,9 +376,10 @@ export class ManagePluginComponent implements OnInit, OnDestroy {
         }
       },
       error: (error) => {
+        this.speakAction('plugins.a11y.update_failed', 3000)
         this.actionFailed.set(true)
         console.error(error)
-        this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+        this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       },
     })
   }
@@ -426,7 +509,14 @@ export class ManagePluginComponent implements OnInit, OnDestroy {
       termRows: this.term.rows,
     }).subscribe({
       next: async () => {
-        this.$toastr.success(`${this.pastTenseVerb()} ${this.pluginName}`, this.toastSuccess)
+        this.speakAction('plugins.a11y.installed_restart', 3000)
+        this.$toastr.success(this.$translate.instant('plugins.manage.toast_success', { verb: this.pastTenseVerb(), name: this.pluginName }), this.toastSuccess)
+
+        // Invalidate caches BEFORE notifying the plugins page — otherwise its
+        // loadInstalledPlugins() reads the pre-install cached list and the
+        // new card doesn't appear until the next manual reload.
+        this.$pluginsCache.invalidate()
+        this.$childBridges.invalidate()
 
         // Trigger refresh of the plugin list in the background
         const refreshFn = this.onRefreshPluginList
@@ -436,8 +526,8 @@ export class ManagePluginComponent implements OnInit, OnDestroy {
 
         // Fetch the updated plugin data and close with it
         try {
-          const installedPlugins = await this.$api.get('/plugins')
-          const installedPlugin = installedPlugins.find((x: { name: string }) => x.name === this.pluginName)
+          const installedPlugins = await this.$pluginsCache.get()
+          const installedPlugin = installedPlugins.find(x => x.name === this.pluginName)
           this.$activeModal.close({ action: 'just-installed', plugin: installedPlugin })
         } catch (error) {
           console.error('Failed to fetch updated plugin data:', error)
@@ -445,10 +535,11 @@ export class ManagePluginComponent implements OnInit, OnDestroy {
         }
       },
       error: (error) => {
+        this.speakAction('plugins.a11y.install_failed', 3000)
         this.actionFailed.set(true)
         console.error(error)
         void this.$router.navigate(['/plugins'])
-        this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+        this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       },
     })
   }
@@ -460,6 +551,9 @@ export class ManagePluginComponent implements OnInit, OnDestroy {
       termRows: this.term.rows,
     }).subscribe({
       next: () => {
+        this.speakAction('plugins.a11y.uninstalled_restart', 3000)
+        this.$pluginsCache.invalidate()
+        this.$childBridges.invalidate()
         // Trigger refresh of the plugin list in the background
         const refreshFn = this.onRefreshPluginList
         if (refreshFn) {
@@ -471,12 +565,14 @@ export class ManagePluginComponent implements OnInit, OnDestroy {
         this.$modal.open(RestartHomebridgeComponent, {
           size: 'lg',
           backdrop: 'static',
+          keyboard: false,
         })
       },
       error: (error) => {
+        this.speakAction('plugins.a11y.uninstall_failed', 3000)
         this.actionFailed.set(true)
         console.error(error)
-        this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+        this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       },
     })
   }
@@ -508,6 +604,7 @@ export class ManagePluginComponent implements OnInit, OnDestroy {
 
     if (res === 'update') {
       // Continue selected, so update homebridge
+      this.speakAction('plugins.a11y.updating_homebridge', 4000)
       this.io.request('homebridge-update', {
         version: this.targetVersion,
         termCols: this.term.cols,
@@ -567,7 +664,7 @@ export class ManagePluginComponent implements OnInit, OnDestroy {
   }
 
   private async getChildBridges(): Promise<void> {
-    const data: ChildBridge[] = await this.$api.get('/status/homebridge/child-bridges')
+    const data = await this.$childBridges.getAll()
     const pluginBridges = data.filter(bridge => this.pluginName === bridge.plugin)
     this.childBridges.set(pluginBridges)
   }

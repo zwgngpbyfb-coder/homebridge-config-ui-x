@@ -98,6 +98,10 @@
       background-color: $primary-dark !important;
     }
 
+    .badge-beta {
+      background-color: $primary-dark !important;
+    }
+
     a {
       &.card-link {
         color: #000000;
@@ -106,6 +110,21 @@
           &:hover {
             color: $primary !important;
           }
+        }
+      }
+    }
+
+    // Update-info widget links: keep <button class="btn btn-link card-link-title">
+    // matching the <a class="card-link card-link-title"> sibling. Bootstrap's
+    // .btn-link colour would otherwise tint the buttons (e.g. orange) while the
+    // anchor stays #000000. Mirrors the dark-mode rule in page-overrides.scss
+    // that already covers both element types via .card-link-title.
+    .card-link-title {
+      color: #000000;
+
+      @media (hover: hover) {
+        &:hover {
+          color: $primary !important;
         }
       }
     }
@@ -146,6 +165,15 @@
       padding: 5px;
       border-radius: 3px;
 
+      @media (hover: hover) {
+        &:hover {
+          color: $primary !important;
+          background-color: rgba(0, 0, 0, 0.05);
+        }
+      }
+    }
+
+    .widget-toolbar-button {
       @media (hover: hover) {
         &:hover {
           color: $primary !important;
@@ -308,6 +336,11 @@
 
     .release-tab {
       color: #333333 !important;
+    }
+
+    .list-group-item-highlight {
+      background-color: rgba($primary, 0.12);
+      box-shadow: inset 3px 0 0 0 $primary;
     }
   }
 }

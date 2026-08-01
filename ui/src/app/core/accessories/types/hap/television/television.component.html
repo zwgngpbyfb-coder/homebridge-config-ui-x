@@ -9,7 +9,7 @@
   <div class="d-flex flex-column h-100">
     <div class="accessory-svg" [attr.aria-label]="'accessories.core.television' | translate">
       <svg width="32px" height="32px" viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg">
-        <! -- stand - ->
+        <!-- stand -->
         <line
           class="stand"
           x1="10"
@@ -21,7 +21,7 @@
           stroke-linecap="round"
           stroke-opacity="0.75"
         />
-        <! -- frame - ->
+        <!-- frame -->
         <rect
           class="screen"
           x="1"
@@ -41,6 +41,10 @@
     @if (service().values?.On || service().values?.Active) {
       <div class="accessory-label grey-text">
         {{ channelList[service().values?.ActiveIdentifier] || ('accessories.control.on' | translate) }}
+        @if (hasCurrentConsumption()) {
+          &middot;
+          {{ currentConsumption() }}W
+        }
       </div>
     } @else {
       <div class="accessory-label grey-text">{{ 'accessories.control.off' | translate }}</div>

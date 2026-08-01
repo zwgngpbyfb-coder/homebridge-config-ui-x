@@ -8,8 +8,10 @@ import {
   Inject,
   Param,
   ParseIntPipe,
+  Patch,
   Post,
   Put,
+  Query,
   UseGuards,
 } from '@nestjs/common'
 import { AuthGuard } from '@nestjs/passport'
@@ -19,12 +21,17 @@ import {
   ApiOkResponse,
   ApiOperation,
   ApiParam,
+  ApiQuery,
   ApiTags,
 } from '@nestjs/swagger'
 
 import { AdminGuard } from '../../core/auth/guards/admin.guard.js'
-import { SetBridgeAlertDto, SetScheduledRestartCronDto } from './config-editor.dto.js'
+import { PortRangeDto, SetBridgeAlertDto, SetScheduledRestartCronDto } from './config-editor.dto.js'
 import { ConfigEditorService } from './config-editor.service.js'
+
+function includesRestartInfo(include: string | undefined): boolean {
+  return (include ?? '').split(',').map(s => s.trim()).includes('restart-info')
+}
 
 @ApiTags('Homebridge Config Editor')
 @ApiBearerAuth()
@@ -43,10 +50,23 @@ export class ConfigEditorController {
   }
 
   @UseGuards(AdminGuard)
-  @ApiOperation({ summary: 'Update the Homebridge `config.json` file.' })
+  @ApiOperation({
+    summary: 'Update the Homebridge `config.json` file.',
+    description: 'Pass `?include=restart-info` to receive `{ config, affectedBridges }` instead of the bare config — used by the editor to skip the follow-up `/status/homebridge/child-bridges` fetch after every save. Default response shape is unchanged.',
+  })
   @ApiBody({ description: 'Homebridge config.json', type: 'json', isArray: false })
+  @ApiQuery({
+    name: 'include',
+    type: 'string',
+    required: false,
+    description: 'Comma-separated extras. Supported: `restart-info`.',
+    example: 'restart-info',
+  })
   @Post()
-  updateConfig(@Body() body) {
+  updateConfig(@Body() body, @Query('include') include?: string) {
+    if (includesRestartInfo(include)) {
+      return this.configEditorService.updateConfigFileWithRestartInfo(body)
+    }
     return this.configEditorService.updateConfigFile(body)
   }
 
@@ -63,31 +83,63 @@ export class ConfigEditorController {
   @UseGuards(AdminGuard)
   @ApiOperation({
     summary: 'Replace the config for a specific plugin.',
-    description: 'An array of all config blocks for the plugin must be provided, missing blocks will be removed. Sending an empty array will remove all plugin config.',
+    description: 'An array of all config blocks for the plugin must be provided, missing blocks will be removed. Sending an empty array will remove all plugin config. Pass `?include=restart-info` to receive `{ config, affectedBridges }` with only this plugin\'s bridges in `affectedBridges` — the plugin settings modals use this to skip the follow-up `/status/homebridge/child-bridges` fetch.',
   })
   @Post('/plugin/:pluginName')
   @ApiBody({ description: 'Array of plugin config blocks', type: 'json', isArray: true })
-  updateConfigForPlugin(@Param('pluginName') pluginName: string, @Body() body) {
+  @ApiQuery({
+    name: 'include',
+    type: 'string',
+    required: false,
+    description: 'Comma-separated extras. Supported: `restart-info`.',
+    example: 'restart-info',
+  })
+  updateConfigForPlugin(@Param('pluginName') pluginName: string, @Body() body, @Query('include') include?: string) {
+    if (includesRestartInfo(include)) {
+      return this.configEditorService.updateConfigForPluginWithRestartInfo(pluginName, body)
+    }
     return this.configEditorService.updateConfigForPlugin(pluginName, body)
   }
 
   @UseGuards(AdminGuard)
   @ApiOperation({
     summary: 'Mark a plugin as disabled.',
+    description: 'Pass `?include=restart-info` to receive `{ config, affectedBridges }` where `config` is the updated `disabledPlugins` array. Default response shape is unchanged.',
   })
   @ApiParam({ name: 'pluginName', type: 'string' })
+  @ApiQuery({
+    name: 'include',
+    type: 'string',
+    required: false,
+    description: 'Comma-separated extras. Supported: `restart-info`.',
+    example: 'restart-info',
+  })
   @Put('plugin/:pluginName/disable')
-  disablePlugin(@Param('pluginName') pluginName) {
+  disablePlugin(@Param('pluginName') pluginName, @Query('include') include?: string) {
+    if (includesRestartInfo(include)) {
+      return this.configEditorService.disablePluginWithRestartInfo(pluginName)
+    }
     return this.configEditorService.disablePlugin(pluginName)
   }
 
   @UseGuards(AdminGuard)
   @ApiOperation({
     summary: 'Mark a plugin as enabled.',
+    description: 'Pass `?include=restart-info` to receive `{ config, affectedBridges }` where `config` is the updated `disabledPlugins` array. Default response shape is unchanged.',
   })
   @ApiParam({ name: 'pluginName', type: 'string' })
+  @ApiQuery({
+    name: 'include',
+    type: 'string',
+    required: false,
+    description: 'Comma-separated extras. Supported: `restart-info`.',
+    example: 'restart-info',
+  })
   @Put('plugin/:pluginName/enable')
-  enablePlugin(@Param('pluginName') pluginName) {
+  enablePlugin(@Param('pluginName') pluginName, @Query('include') include?: string) {
+    if (includesRestartInfo(include)) {
+      return this.configEditorService.enablePluginWithRestartInfo(pluginName)
+    }
     return this.configEditorService.enablePlugin(pluginName)
   }
 
@@ -104,6 +156,24 @@ export class ConfigEditorController {
   @Put('/ui')
   setPropertyForUi(@Body() { key, value }) {
     return this.configEditorService.setPropertyForUi(key, value)
+  }
+
+  @UseGuards(AdminGuard)
+  @ApiOperation({
+    summary: 'Update multiple Homebridge UI config properties in a single disk write.',
+    description: 'Body is a `{ key: value }` map. Keys support dot notation for nested properties (e.g. `terminal.fontSize`). The settings page batches concurrent field edits through this endpoint so a burst of changes is one PATCH instead of one PUT per field.',
+  })
+  @ApiBody({
+    description: 'Map of UI config property keys to their new values.',
+    schema: {
+      type: 'object',
+      additionalProperties: true,
+      example: { 'theme': 'red', 'lang': 'auto', 'terminal.fontSize': 14 },
+    },
+  })
+  @Patch('/ui')
+  patchPropertiesForUi(@Body() body: Record<string, any>) {
+    return this.configEditorService.setPropertiesForUi(body)
   }
 
   @UseGuards(AdminGuard)
@@ -127,6 +197,21 @@ export class ConfigEditorController {
   @ApiBody({ description: 'Array of plugin names to hide updates for in the UI.', type: 'json', isArray: true })
   setPluginsHideUpdatesFor(@Body() { body }) {
     return this.configEditorService.setPluginsHideUpdatesFor(body)
+  }
+
+  @UseGuards(AdminGuard)
+  @Get('/ui/plugins/hide-child-bridge-setup-for')
+  @ApiOperation({ summary: 'Get the plugins hide child-bridge-setup recommendation list.' })
+  getPluginsHideChildBridgeSetupFor(): Promise<string[]> {
+    return this.configEditorService.getPluginsHideChildBridgeSetupFor()
+  }
+
+  @UseGuards(AdminGuard)
+  @Put('/ui/plugins/hide-child-bridge-setup-for')
+  @ApiOperation({ summary: 'Update the plugins hide child-bridge-setup recommendation list.' })
+  @ApiBody({ description: 'Array of plugin names for which the set-up child bridge recommendation should be hidden.', type: 'json', isArray: true })
+  setPluginsHideChildBridgeSetupFor(@Body() { body }) {
+    return this.configEditorService.setPluginsHideChildBridgeSetupFor(body)
   }
 
   @UseGuards(AdminGuard)
@@ -234,9 +319,8 @@ export class ConfigEditorController {
 
   @UseGuards(AdminGuard)
   @ApiOperation({ summary: 'Set the Matter port range configuration.' })
-  @ApiBody({ description: 'Object with start and end properties.', type: 'json', isArray: false })
   @Put('/matter/ports')
-  setMatterPortRange(@Body() body: { start?: number, end?: number }) {
+  setMatterPortRange(@Body() body: PortRangeDto) {
     return this.configEditorService.setMatterPortRange(body)
   }
 
@@ -269,5 +353,37 @@ export class ConfigEditorController {
   @Delete('/matter')
   deleteMatterConfig() {
     return this.configEditorService.deleteMatterConfig()
+  }
+
+  @UseGuards(AdminGuard)
+  @ApiOperation({
+    summary: 'Enable or disable Matter for the main bridge in place',
+    description: 'Toggles `bridge.matter.enabled` without removing the config or its commissioning storage, so Matter can be re-enabled without re-commissioning. Requires Matter to already be configured.',
+  })
+  @ApiBody({ description: 'Matter enablement', type: 'json' })
+  @Put('/matter/enabled')
+  setMatterEnabled(@Body() body: { enabled: boolean, restart?: boolean, externalsOnly?: boolean }) {
+    return this.configEditorService.setMatterEnabled(body.enabled, body.restart ?? true, body.externalsOnly ?? false)
+  }
+
+  @UseGuards(AdminGuard)
+  @ApiOperation({
+    summary: 'Get HAP configuration for the main bridge',
+    description: 'Returns whether HAP is published for the main Homebridge bridge and the supported nested HAP options. HAP is on by default. Reads tolerate both the legacy `bridge.hap: false` boolean form and the nested object form used by newer Homebridge versions.',
+  })
+  @Get('/hap')
+  getHapEnabled() {
+    return this.configEditorService.getHapEnabled()
+  }
+
+  @UseGuards(AdminGuard)
+  @ApiOperation({
+    summary: 'Update HAP configuration for the main bridge',
+    description: 'Updates HAP enablement and supported nested options for the main Homebridge bridge. The shape written to `bridge.hap` depends on feature support in the running Homebridge version.',
+  })
+  @ApiBody({ description: 'HAP configuration', type: 'json' })
+  @Put('/hap')
+  setHapEnabled(@Body() body: { enabled: boolean, restart?: boolean, externalsOnly?: boolean, disableIdentifyingMaterial?: boolean }) {
+    return this.configEditorService.setHapEnabled(body.enabled, body.restart ?? true, body.externalsOnly ?? false, body.disableIdentifyingMaterial)
   }
 }

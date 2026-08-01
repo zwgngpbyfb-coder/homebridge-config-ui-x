@@ -12,7 +12,10 @@ nodemon.json
 nest-cli.json
 .vscode
 .github
+.claude
 scripts/lang-sync.ts
+scripts/fontawesome-subset.mjs
+scripts/emoji-shortnames.mjs
 test
 
 # Logs
@@ -77,6 +80,8 @@ yarn.lock
 .env
 .DS_Store
 .idea
+CLAUDE.md
 
 public/assets/monaco/monaco.d.ts
 !public/assets/monaco/min/vs/base/browser/ui/codicons/codicon/codicon.ttf
+patches/

@@ -1,179 +1,192 @@
 <div class="flex-column d-flex align-items-stretch h-100 w-100 pb-3 overflow-auto no-scrollbars">
+  <span class="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
+    {{ homebridgeLiveMessage() }}
+  </span>
+  @for (bridge of childBridges(); track bridge.username) {
+    <span class="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
+      {{ childBridgeLiveMessages()[bridge.username || bridge.name] }}
+    </span>
+  }
   <div class="drag-handler p-2" [class.widget-cursor]="widget().draggable">
     {{ 'child_bridge.bridges' | translate }}
   </div>
   <div
     class="d-flex flex-wrap w-100 mt-0 justify-content-start gridster-item-content overflow-auto no-scrollbars align-items-center"
   >
-    <! -- Main Bridge - ->
-    <div class="hb-status-item hb-status-item-quarter d-flex flex-row w-100 px-3 mt-2 mb-1">
+    <button
+      type="button"
+      class="hb-status-item hb-status-item-quarter hb-status-row d-flex flex-row w-100 px-3 mt-2 mb-1 text-start"
+      [attr.aria-label]="mainBridgeAriaLabel()"
+      [attr.aria-disabled]="homebridgeStatus()?.status === 'pending' || isRestarting() || !isAdmin ? 'true' : null"
+      (click)="!(homebridgeStatus()?.status === 'pending' || isRestarting() || !isAdmin) && restartHomebridge()"
+    >
       <div class="hb-status-icon d-flex align-items-center">
         <i
           class="fas fa-hap fa-sm"
+          aria-hidden="true"
           container="body"
           placement="right"
           triggers="hover"
-          [class.green-text]="homebridgeStatus()?.status === 'ok' && !isRestarting()"
-          [class.text-warning]="homebridgeStatus()?.status === 'pending' || isRestarting()"
-          [class.red-text]="homebridgeStatus()?.status === 'down' && !isRestarting()"
+          [class.green-text]="
+            !isMainHapDisabled() && !isMainHapExternalsOnly() && homebridgeStatus()?.status === 'ok' && !isRestarting()
+          "
+          [class.text-warning]="
+            !isMainHapDisabled() &&
+            !isMainHapExternalsOnly() &&
+            (homebridgeStatus()?.status === 'pending' || isRestarting())
+          "
+          [class.red-text]="
+            !isMainHapDisabled() &&
+            !isMainHapExternalsOnly() &&
+            homebridgeStatus()?.status === 'down' &&
+            !isRestarting()
+          "
+          [class.grey-text]="isMainHapDisabled() && !isMainHapExternalsOnly()"
+          [class.opacity-muted]="isMainHapDisabled() && !isMainHapExternalsOnly()"
+          [class.text-info]="isMainHapExternalsOnly()"
           [openDelay]="150"
-          [ngbTooltip]="
-            (homebridgeStatus()?.status === 'down' && !isRestarting()
-              ? 'status.services.hap_not_running'
-              : 'status.services.hap_running'
-            ) | translate
-          "
-          [attr.aria-label]="
-            (homebridgeStatus()?.status === 'down' && !isRestarting()
-              ? 'status.services.hap_not_running'
-              : 'status.services.hap_running'
-            ) | translate
-          "
+          [ngbTooltip]="mainHapTooltipKey() | translate"
         ></i>
         @if (isMatterSupported) {
           <i
             class="fas fa-matter fa-sm ms-2"
+            aria-hidden="true"
             container="body"
             placement="right"
             triggers="hover"
             [class.green-text]="
-              homebridgeStatus()?.matter?.enabled && homebridgeStatus()?.status === 'ok' && !isRestarting()
+              !isMainMatterExternalsOnly() &&
+              homebridgeStatus()?.matter?.enabled &&
+              homebridgeStatus()?.status === 'ok' &&
+              !isRestarting()
             "
             [class.text-warning]="
-              homebridgeStatus()?.matter?.enabled && (homebridgeStatus()?.status === 'pending' || isRestarting())
+              !isMainMatterExternalsOnly() &&
+              homebridgeStatus()?.matter?.enabled &&
+              (homebridgeStatus()?.status === 'pending' || isRestarting())
             "
             [class.red-text]="
-              homebridgeStatus()?.matter?.enabled && homebridgeStatus()?.status === 'down' && !isRestarting()
+              !isMainMatterExternalsOnly() &&
+              homebridgeStatus()?.matter?.enabled &&
+              homebridgeStatus()?.status === 'down' &&
+              !isRestarting()
             "
-            [class.grey-text]="!homebridgeStatus()?.matter?.enabled"
-            [class.opacity-muted]="!homebridgeStatus()?.matter?.enabled"
+            [class.grey-text]="!homebridgeStatus()?.matter?.enabled && !isMainMatterExternalsOnly()"
+            [class.opacity-muted]="!homebridgeStatus()?.matter?.enabled && !isMainMatterExternalsOnly()"
+            [class.text-info]="isMainMatterExternalsOnly()"
             [openDelay]="150"
             [ngbTooltip]="
-              (homebridgeStatus()?.matter?.enabled
-                ? homebridgeStatus()?.status === 'down' && !isRestarting()
-                  ? 'status.services.matter_not_running'
-                  : 'status.services.matter_running'
-                : 'status.services.matter_not_enabled'
-              ) | translate
-            "
-            [attr.aria-label]="
-              (homebridgeStatus()?.matter?.enabled
-                ? homebridgeStatus()?.status === 'down' && !isRestarting()
-                  ? 'status.services.hap_not_running'
-                  : 'status.services.hap_running'
-                : 'status.services.hap_not_enabled'
+              (isMainMatterExternalsOnly()
+                ? 'status.services.matter_externals_only'
+                : homebridgeStatus()?.matter?.enabled
+                  ? homebridgeStatus()?.status === 'down' && !isRestarting()
+                    ? 'status.services.matter_not_running'
+                    : 'status.services.matter_running'
+                  : 'status.services.matter_not_enabled'
               ) | translate
             "
           ></i>
         }
       </div>
       <div class="align-self-center flex-child px-2">{{ homebridgeStatus()?.name || 'Homebridge' }}</div>
-      <div class="grey-text ms-auto d-flex align-items-center">
+      <div class="grey-text ms-auto d-flex align-items-center" aria-hidden="true">
         @if (homebridgeStatus()?.status !== 'pending' && !isRestarting() && isAdmin) {
-          <button
-            type="button"
-            class="icon-button-reset"
-            container="body"
-            triggers="hover"
-            placement="left"
-            [ngbTooltip]="'menu.tooltip_restart' | translate"
-            [attr.aria-label]="'menu.tooltip_restart' | translate"
-            [openDelay]="150"
-            (click)="restartHomebridge()"
-          >
-            <i class="fas fa-power-off" aria-hidden="true"></i>
-          </button>
+          <i class="fas fa-power-off"></i>
         }
         @if (homebridgeStatus()?.status === 'pending' || isRestarting()) {
           <i class="fas fa-circle-notch fa-spin"></i>
         }
       </div>
-    </div>
-    <! -- Child Bridges - ->
+    </button>
     @for (bridge of childBridges(); track bridge.username) {
-      <div class="hb-status-item hb-status-item-quarter d-flex flex-row w-100 px-3 mt-2 mb-1">
+      <button
+        type="button"
+        class="hb-status-item hb-status-item-quarter hb-status-row d-flex flex-row w-100 px-3 mt-2 mb-1 text-start"
+        [attr.aria-label]="childBridgeAriaLabel(bridge)"
+        [attr.aria-disabled]="
+          bridge.status === 'pending' || bridge.restarting || isRestarting() || !isAdmin ? 'true' : null
+        "
+        (click)="
+          !(bridge.status === 'pending' || bridge.restarting || isRestarting() || !isAdmin) &&
+            restartChildBridge(bridge)
+        "
+      >
         <div class="hb-status-icon d-flex align-items-center">
           <i
             class="fas fa-hap fa-sm"
+            aria-hidden="true"
             container="body"
             placement="right"
             triggers="hover"
-            [class.green-text]="bridge.status === 'ok' && !bridge.restarting && !isRestarting()"
-            [class.text-warning]="bridge.status === 'pending' || bridge.restarting || isRestarting()"
-            [class.red-text]="bridge.status === 'down' && !bridge.restarting && !isRestarting()"
+            [class.green-text]="
+              !isChildHapDisabled(bridge) &&
+              !isChildHapExternalsOnly(bridge) &&
+              bridge.status === 'ok' &&
+              !bridge.restarting &&
+              !isRestarting()
+            "
+            [class.text-warning]="
+              !isChildHapDisabled(bridge) &&
+              !isChildHapExternalsOnly(bridge) &&
+              (bridge.status === 'pending' || bridge.restarting || isRestarting())
+            "
+            [class.red-text]="
+              !isChildHapDisabled(bridge) &&
+              !isChildHapExternalsOnly(bridge) &&
+              bridge.status === 'down' &&
+              !bridge.restarting &&
+              !isRestarting()
+            "
+            [class.grey-text]="isChildHapDisabled(bridge) && !isChildHapExternalsOnly(bridge)"
+            [class.opacity-muted]="isChildHapDisabled(bridge) && !isChildHapExternalsOnly(bridge)"
+            [class.text-info]="isChildHapExternalsOnly(bridge)"
             [openDelay]="150"
-            [ngbTooltip]="
-              (bridge.status === 'down' && !bridge.restarting && !isRestarting()
-                ? 'status.services.hap_not_running'
-                : 'status.services.hap_running'
-              ) | translate
-            "
-            [attr.aria-label]="
-              (bridge.status === 'down' && !bridge.restarting && !isRestarting()
-                ? 'status.services.hap_not_running'
-                : 'status.services.hap_running'
-              ) | translate
-            "
+            [ngbTooltip]="childHapTooltipKey(bridge) | translate"
           ></i>
           @if (isMatterSupported) {
             <i
               class="fas fa-matter fa-sm ms-2"
+              aria-hidden="true"
               container="body"
               placement="right"
               triggers="hover"
               [class.green-text]="
-                bridge.matterConfig && bridge.status === 'ok' && !bridge.restarting && !isRestarting()
+                !isChildMatterExternalsOnly(bridge) &&
+                isChildMatterEnabled(bridge) &&
+                bridge.status === 'ok' &&
+                !bridge.restarting &&
+                !isRestarting()
               "
               [class.text-warning]="
-                bridge.matterConfig && (bridge.status === 'pending' || bridge.restarting || isRestarting())
+                !isChildMatterExternalsOnly(bridge) &&
+                isChildMatterEnabled(bridge) &&
+                (bridge.status === 'pending' || bridge.restarting || isRestarting())
               "
               [class.red-text]="
-                bridge.matterConfig && bridge.status === 'down' && !bridge.restarting && !isRestarting()
+                !isChildMatterExternalsOnly(bridge) &&
+                isChildMatterEnabled(bridge) &&
+                bridge.status === 'down' &&
+                !bridge.restarting &&
+                !isRestarting()
               "
-              [class.grey-text]="!bridge.matterConfig"
-              [class.opacity-muted]="!bridge.matterConfig"
+              [class.grey-text]="!isChildMatterEnabled(bridge) && !isChildMatterExternalsOnly(bridge)"
+              [class.opacity-muted]="!isChildMatterEnabled(bridge) && !isChildMatterExternalsOnly(bridge)"
+              [class.text-info]="isChildMatterExternalsOnly(bridge)"
               [openDelay]="150"
-              [ngbTooltip]="
-                (bridge.matterConfig
-                  ? bridge.status === 'down' && !bridge.restarting && !isRestarting()
-                    ? 'status.services.matter_not_running'
-                    : 'status.services.matter_running'
-                  : 'status.services.matter_not_enabled'
-                ) | translate
-              "
-              [attr.aria-label]="
-                (bridge.matterConfig
-                  ? bridge.status === 'down' && !bridge.restarting && !isRestarting()
-                    ? 'status.services.matter_not_running'
-                    : 'status.services.matter_running'
-                  : 'status.services.matter_not_enabled'
-                ) | translate
-              "
+              [ngbTooltip]="childMatterTooltipKey(bridge) | translate"
             ></i>
           }
         </div>
         <div class="align-self-center flex-child px-2">{{ bridge.name }}</div>
-        <div class="grey-text ms-auto d-flex align-items-center">
+        <div class="grey-text ms-auto d-flex align-items-center" aria-hidden="true">
           @if (bridge.status !== 'pending' && !bridge.restarting && !isRestarting() && isAdmin) {
-            <button
-              type="button"
-              class="icon-button-reset"
-              container="body"
-              triggers="hover"
-              placement="left"
-              [ngbTooltip]="'menu.tooltip_restart' | translate"
-              [attr.aria-label]="'menu.tooltip_restart' | translate"
-              [openDelay]="150"
-              (click)="restartChildBridge(bridge)"
-            >
-              <i class="fas fa-power-off" aria-hidden="true"></i>
-            </button>
+            <i class="fas fa-power-off"></i>
           }
           @if (bridge.status === 'pending' || bridge.restarting || isRestarting()) {
             <i class="fas fa-circle-notch fa-spin"></i>
           }
         </div>
-      </div>
+      </button>
     }
   </div>
 </div>

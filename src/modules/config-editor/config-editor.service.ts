@@ -1,9 +1,10 @@
-import { readdir, readFile, rename, unlink } from 'node:fs/promises'
+import { randomInt } from 'node:crypto'
+import { copyFile, readdir, readFile, unlink } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
-import { BadRequestException, Inject, Injectable, NotFoundException } from '@nestjs/common'
+import { BadRequestException, Inject, Injectable, NotFoundException, OnApplicationBootstrap } from '@nestjs/common'
 import dayjs from 'dayjs'
-import { ensureDir, move, pathExists, readJson, remove, writeJsonSync } from 'fs-extra/esm'
+import { ensureDir, move, pathExists, readJson, remove } from 'fs-extra/esm'
 import { gte } from 'semver'
 
 import {
@@ -13,24 +14,52 @@ import {
   PlatformConfig,
 } from '../../core/config/config.interfaces.js'
 import { ConfigService } from '../../core/config/config.service.js'
+import { JsonFileStoreService } from '../../core/fs/json-file-store.service.js'
 import { HomebridgeIpcService } from '../../core/homebridge-ipc/homebridge-ipc.service.js'
 import { Logger } from '../../core/logger/logger.service.js'
 import { MatterConfig } from '../../core/matter/matter.interfaces.js'
-import { RE_COLON, RE_CONFIG_BACKUP, RE_PIN, RE_PLUGIN_NAME, RE_USERNAME } from '../../core/regex.constants.js'
+import { RE_COLON, RE_CONFIG_BACKUP, RE_PIN, RE_PLUGIN_NAME, RE_SAFE_RESTART_CMD, RE_USERNAME } from '../../core/regex.constants.js'
 import { SchedulerService } from '../../core/scheduler/scheduler.service.js'
+import { BackupService } from '../backup/backup.service.js'
+import { ChildBridgesService } from '../child-bridges/child-bridges.service.js'
 import { PluginsService } from '../plugins/plugins.service.js'
 
+export interface ConfigEditorRestartInfo<T> {
+  config: T
+  affectedBridges: Awaited<ReturnType<ChildBridgesService['getChildBridges']>>
+}
+
 @Injectable()
-export class ConfigEditorService {
+export class ConfigEditorService implements OnApplicationBootstrap {
+  // Resolves after start() has finished, so updateConfigFile() can await
+  // it and never race with the in-flight backup migration that
+  // start() runs at boot. Resolves immediately if no save lands.
+  private readonly ready: Promise<void>
+  private resolveReady!: () => void
+
   constructor(
     @Inject(Logger) private readonly logger: Logger,
     @Inject(ConfigService) private readonly configService: ConfigService,
     @Inject(SchedulerService) private readonly schedulerService: SchedulerService,
     @Inject(PluginsService) private readonly pluginsService: PluginsService,
     @Inject(HomebridgeIpcService) private readonly homebridgeIpcService: HomebridgeIpcService,
+    @Inject(ChildBridgesService) private readonly childBridgesService: ChildBridgesService,
+    @Inject(BackupService) private readonly backupService: BackupService,
+    @Inject(JsonFileStoreService) private readonly jsonStore: JsonFileStoreService,
   ) {
-    this.start()
+    this.ready = new Promise((res) => {
+      this.resolveReady = res
+    })
     this.scheduleConfigBackupCleanup()
+  }
+
+  async onApplicationBootstrap(): Promise<void> {
+    // Run start() through Nest's lifecycle so the migration completes
+    // before any request-driven save can land. Otherwise
+    // updateConfigFile()'s backup-snapshot and migrateConfigBackups()'s
+    // move/remove pass could touch the same files concurrently.
+    await this.start()
+    this.resolveReady()
   }
 
   /**
@@ -53,8 +82,10 @@ export class ConfigEditorService {
     this.logger.debug(`Next config.json backup cleanup scheduled for ${scheduleRule.nextInvocationDate(new Date()).toString()}.`)
 
     this.schedulerService.scheduleJob('cleanup-config-backups', scheduleRule, () => {
-      this.logger.log('Running job to cleanup config.json backup files older than 60 days...')
-      this.cleanupConfigBackups()
+      this.logger.debug('Running job to cleanup config.json backup files older than 60 days...')
+      this.cleanupConfigBackups().catch((e) => {
+        this.logger.error(`config.json backup cleanup failed as ${e?.message || e}.`)
+      })
     })
   }
 
@@ -83,9 +114,47 @@ export class ConfigEditorService {
   }
 
   /**
+   * Throw a BadRequestException if a *new* value for `ui.restart`,
+   * `ui.linux.restart`, or `ui.linux.shutdown` doesn't match the
+   * allowlist regex. Pre-existing values from earlier installs are
+   * grandfathered — comparing the incoming value to the in-memory
+   * `configService.ui` snapshot lets users with custom legacy commands
+   * keep saving unrelated config changes, while still blocking any
+   * fresh introduction of shell-injection-capable commands through the
+   * settings UI or the full-config JSON editor.
+   */
+  private assertRestartCommandsSafe(config: HomebridgeConfig): void {
+    const newUi = config.platforms?.find(p => p?.platform === 'config') as any
+    if (!newUi) {
+      return
+    }
+    const oldUi = this.configService.ui as any
+    const checks: Array<{ path: string, newValue: unknown, oldValue: unknown }> = [
+      { path: 'restart', newValue: newUi.restart, oldValue: oldUi?.restart },
+      { path: 'linux.restart', newValue: newUi.linux?.restart, oldValue: oldUi?.linux?.restart },
+      { path: 'linux.shutdown', newValue: newUi.linux?.shutdown, oldValue: oldUi?.linux?.shutdown },
+    ]
+    for (const { path, newValue, oldValue } of checks) {
+      if (newValue === oldValue) {
+        continue
+      }
+      if (newValue === undefined || newValue === null || newValue === '') {
+        continue
+      }
+      if (typeof newValue !== 'string' || !RE_SAFE_RESTART_CMD.test(newValue)) {
+        throw new BadRequestException(`Refusing to save unsafe restart/shutdown command for "${path}". The command must use systemctl, service, shutdown, reboot, poweroff, halt, or init, optionally prefixed with sudo, and may not contain shell metacharacters.`)
+      }
+    }
+  }
+
+  /**
    * Updates the config file
    */
   public async updateConfigFile(config: HomebridgeConfig) {
+    // Wait until bootstrap-time migration has finished. Otherwise a save
+    // landing during start() could race with the backup migration's
+    // move/remove of legacy config.json.<ts> files.
+    await this.ready
     const now = new Date()
 
     if (!config) {
@@ -149,6 +218,14 @@ export class ConfigEditorService {
       config.platforms = []
     }
 
+    // Reject unsafe restart/shutdown commands in the UI platform block.
+    // Both save paths land here — the full-config JSON editor (`POST
+    // /config-editor`) and the patch-style settings UI (`PUT/PATCH
+    // /config-editor/ui` → `setPropertiesForUi`) — so this is the right
+    // chokepoint for the allowlist check. Runs after the array-shape
+    // coercion above so the find() below can't blow up on bad input.
+    this.assertRestartCommandsSafe(config)
+
     // Ensure config.plugins is an array and not empty
     if (config.plugins && Array.isArray(config.plugins)) {
       if (!config.plugins.length) {
@@ -168,9 +245,14 @@ export class ConfigEditorService {
       delete config.disabledPlugins
     }
 
-    // Create backup of existing config
+    // Snapshot the existing config to a timestamped backup path before
+    // overwriting. copyFile keeps the live file present (never unlinked)
+    // so a crash between snapshot and write can't lose config.json. The
+    // ENOENT case here means there isn't a live config yet — first
+    // install or first save after wipe — so make sure the backup
+    // directory exists ready for the next save and proceed.
     try {
-      await rename(this.configService.configPath, resolve(this.configService.configBackupPath, `config.json.${now.getTime().toString()}`))
+      await copyFile(this.configService.configPath, resolve(this.configService.configBackupPath, `config.json.${now.getTime().toString()}`))
     } catch (e) {
       if (e.code === 'ENOENT') {
         await this.ensureBackupPathExists()
@@ -179,8 +261,11 @@ export class ConfigEditorService {
       }
     }
 
-    // Save config file
-    writeJsonSync(this.configService.configPath, config, { spaces: 4 })
+    // Atomic write via shared JsonFileStore: write-temp + fsync + rename
+    // under the per-path mutex. Closes both the half-written-file
+    // window AND the concurrent read-modify-write race when this method
+    // is reached from multiple in-flight save endpoints at once.
+    await this.jsonStore.write(this.configService.configPath, config, { spaces: 4 })
 
     this.logger.log('Changes to config.json saved.')
 
@@ -346,44 +431,111 @@ export class ConfigEditorService {
   }
 
   public async setPropertyForUi(property: string, value: any) {
-    // Cannot update the platform property
-    if (property === 'platform') {
+    await this.setPropertiesForUi({ [property]: value })
+  }
+
+  /**
+   * Apply multiple UI config properties in a single read/write of the
+   * Homebridge config file. The settings page batches concurrent field
+   * changes here so a burst of edits collapses into one disk write.
+   */
+  public async setPropertiesForUi(properties: Record<string, any>): Promise<void> {
+    if (!properties || typeof properties !== 'object' || Array.isArray(properties)) {
+      throw new BadRequestException('Properties must be a key/value object.')
+    }
+
+    const entries = Object.entries(properties)
+    if (entries.length === 0) {
+      return
+    }
+
+    if (entries.some(([key]) => key === 'platform')) {
       throw new BadRequestException('Cannot update the platform property.')
     }
 
-    // 1. Get the current config for the Homebridge UI
-    const config = await this.getConfigFile()
-    const pluginConfig = config.platforms.find(x => x.platform === 'config')
-
-    // 2. Calculate the property, split dots into nested properties
     const forbiddenKeys = ['__proto__', 'constructor', 'prototype']
+    const offending = entries.find(([key]) => key.split('.').some(segment => forbiddenKeys.includes(segment)))
+    if (offending) {
+      throw new BadRequestException(`Property "${offending[0]}" contains a forbidden key segment.`)
+    }
+
+    // Read-modify-write inside the JsonFileStore's per-path mutex so
+    // two concurrent PATCH calls (multi-tab settings save, batched
+    // field edits) can't both load the same baseline and clobber each
+    // other on write. The mutator runs synchronously inside the lock;
+    // the mutate() call also handles the atomic write-temp/fsync/
+    // rename and the rotating backup snapshot.
+    await this.ready
+    const now = new Date()
+    await this.jsonStore.mutate<HomebridgeConfig>(
+      this.configService.configPath,
+      (config) => {
+        if (!config) {
+          config = {} as HomebridgeConfig
+        }
+        if (!config.platforms || !Array.isArray(config.platforms)) {
+          config.platforms = []
+        }
+        let pluginConfig = config.platforms.find(x => x.platform === 'config') as PlatformConfig | undefined
+        if (!pluginConfig) {
+          pluginConfig = { platform: 'config' } as PlatformConfig
+          config.platforms.push(pluginConfig)
+        }
+        for (const [property, value] of entries) {
+          this.applyPropertyToPluginConfig(pluginConfig, property, value)
+        }
+        config.platforms[config.platforms.findIndex(x => x.platform === 'config')] = this.cleanUpUiConfig(pluginConfig)
+        // Restart-command allowlist runs on the same chokepoint as the
+        // full-config save path so a crafted PATCH can't smuggle an
+        // unsafe `ui.restart` value past the runtime guard.
+        this.assertRestartCommandsSafe(config)
+        return config
+      },
+      {
+        spaces: 4,
+        backupTo: resolve(this.configService.configBackupPath, `config.json.${now.getTime().toString()}`),
+      },
+    )
+
+    // Re-parse the saved config into the runtime config service so
+    // subsequent reads reflect the patched UI block.
+    const updatedConfig = await this.getConfigFile()
+    this.configService.parseConfig(JSON.parse(JSON.stringify(updatedConfig)))
+    this.logger.log('Changes to config.json saved.')
+
+    // If the scheduled-backup toggle changed, re-register the cron
+    // immediately. Otherwise the scheduler keeps using the value
+    // captured at module construction and the user's toggle does
+    // nothing until the next UI restart.
+    if (entries.some(([key]) => key === 'scheduledBackupDisable')) {
+      this.backupService.refreshBackupSchedule()
+    }
+  }
+
+  private applyPropertyToPluginConfig(pluginConfig: any, property: string, value: any): void {
     if (property.includes('.')) {
       const properties = property.split('.')
       let current = pluginConfig
 
       for (let i = 0; i < properties.length - 1; i += 1) {
-        if (!forbiddenKeys.includes(properties[i])) {
-          if (!current[properties[i]]) {
-            current[properties[i]] = {}
-          }
-          current = current[properties[i]]
+        const pathSegment = properties[i]
+        const hasOwnSegment = Object.hasOwn(current, pathSegment)
+        if (!hasOwnSegment && pathSegment in current) {
+          throw new BadRequestException(`Property "${property}" contains an invalid nested key segment.`)
         }
+        if (!hasOwnSegment) {
+          current[pathSegment] = {}
+        }
+        if (typeof current[pathSegment] !== 'object' || Array.isArray(current[pathSegment])) {
+          throw new BadRequestException(`Property "${property}" cannot traverse through a non-object value.`)
+        }
+        current = current[pathSegment]
       }
 
-      const finalProperty = properties.at(-1)
-      if (!forbiddenKeys.includes(finalProperty)) {
-        // 3. Update the final property
-        current[finalProperty] = value
-      }
+      current[properties.at(-1)] = value
     } else {
-      if (!forbiddenKeys.includes(property)) {
-        pluginConfig[property] = value
-      }
+      pluginConfig[property] = value
     }
-
-    // 4. Clean and save the UI config block
-    config.platforms[config.platforms.findIndex(x => x.platform === 'config')] = this.cleanUpUiConfig(pluginConfig)
-    await this.updateConfigFile(config)
   }
 
   /**
@@ -437,6 +589,33 @@ export class ConfigEditorService {
       .map(x => x.trim().toLowerCase())
 
     // 3. Clean and save the UI config block
+    config.platforms[config.platforms.findIndex(x => x.platform === 'config')] = this.cleanUpUiConfig(pluginConfig)
+    await this.updateConfigFile(config)
+  }
+
+  /**
+   * Get the plugin hide child-bridge-setup recommendation list
+   */
+  public async getPluginsHideChildBridgeSetupFor(): Promise<string[]> {
+    const config = await this.getConfigFile()
+    const pluginConfig = config.platforms.find(x => x.platform === 'config')
+    return pluginConfig?.plugins?.hideChildBridgeSetupFor || []
+  }
+
+  /**
+   * Set the plugin hide child-bridge-setup recommendation list (this request is not partial)
+   */
+  public async setPluginsHideChildBridgeSetupFor(value: string[]) {
+    const config = await this.getConfigFile()
+    const pluginConfig = config.platforms.find(x => x.platform === 'config')
+
+    if (!pluginConfig.plugins) {
+      pluginConfig.plugins = {}
+    }
+    pluginConfig.plugins.hideChildBridgeSetupFor = (value || [])
+      .filter(x => typeof x === 'string' && x.trim() !== '' && RE_PLUGIN_NAME.test(x.trim()))
+      .map(x => x.trim().toLowerCase())
+
     config.platforms[config.platforms.findIndex(x => x.platform === 'config')] = this.cleanUpUiConfig(pluginConfig)
     await this.updateConfigFile(config)
   }
@@ -585,15 +764,71 @@ export class ConfigEditorService {
   }
 
   /**
-   * List config backups
+   * Compute the restart-info wrapper used by the mutation endpoints when
+   * the caller passes `?include=restart-info`. Pulls running child bridges
+   * via IPC and, for plugin-scoped mutations, filters to that plugin so
+   * the frontend can skip the follow-up `/status/homebridge/child-bridges`
+   * call it used to issue after every save.
+   */
+  private async buildRestartInfo<T>(payload: T, pluginName: string | null): Promise<ConfigEditorRestartInfo<T>> {
+    // The config has already been persisted by the caller. Treat the IPC
+    // fetch as best-effort: if Homebridge is mid-restart or the IPC
+    // channel is missing (requestResponse times out after 3 s), surface
+    // an empty `affectedBridges` instead of rejecting the wrapped
+    // endpoint — otherwise a successful save returns 500 to the UI even
+    // though config.json on disk reflects the new state.
+    let affectedBridges: Awaited<ReturnType<ChildBridgesService['getChildBridges']>> = []
+    try {
+      const allBridges = await this.childBridgesService.getChildBridges()
+      affectedBridges = pluginName === null
+        ? allBridges
+        : allBridges.filter(bridge => bridge.plugin === pluginName)
+    } catch (e) {
+      this.logger.warn(`Could not fetch child bridges for restart-info wrapper as ${e.message}.`)
+    }
+    return {
+      config: payload,
+      affectedBridges,
+    }
+  }
+
+  /**
+   * `updateConfigFile` + restart-info wrapper. Used by the controller when
+   * the caller opts in via `?include=restart-info`.
+   */
+  public async updateConfigFileWithRestartInfo(config: HomebridgeConfig): Promise<ConfigEditorRestartInfo<HomebridgeConfig>> {
+    const saved = await this.updateConfigFile(config)
+    return this.buildRestartInfo(saved, null)
+  }
+
+  public async updateConfigForPluginWithRestartInfo(pluginName: string, pluginConfig: Record<string, any>[]): Promise<ConfigEditorRestartInfo<Record<string, any>[]>> {
+    const saved = await this.updateConfigForPlugin(pluginName, pluginConfig)
+    return this.buildRestartInfo(saved, pluginName)
+  }
+
+  public async disablePluginWithRestartInfo(pluginName: string): Promise<ConfigEditorRestartInfo<string[]>> {
+    // Disable first, then capture the snapshot — mirrors the enable path
+    // and avoids the case where an IPC failure (e.g. Homebridge
+    // restarting) before mutation blocks the user-requested disable from
+    // ever running. buildRestartInfo treats the IPC fetch as best-effort
+    // so the disable still completes if IPC is unavailable.
+    const disabledPlugins = await this.disablePlugin(pluginName)
+    return this.buildRestartInfo(disabledPlugins, pluginName)
+  }
+
+  public async enablePluginWithRestartInfo(pluginName: string): Promise<ConfigEditorRestartInfo<string[]>> {
+    const disabledPlugins = await this.enablePlugin(pluginName)
+    return this.buildRestartInfo(disabledPlugins, pluginName)
+  }
+
+  /**
+   * List config backups (newest first by timestamp suffix).
    */
   public async listConfigBackups() {
     const dirContents = await readdir(this.configService.configBackupPath)
 
     return dirContents
       .filter(x => x.match(RE_CONFIG_BACKUP))
-      .sort()
-      .reverse()
       .map((x) => {
         const ext = x.split('.')
         if (ext.length === 3 && !Number.isNaN(ext[2] as any)) {
@@ -607,6 +842,7 @@ export class ConfigEditorService {
         }
       })
       .filter(x => x && !Number.isNaN(x.timestamp.getTime()))
+      .sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime())
   }
 
   /**
@@ -697,8 +933,11 @@ export class ConfigEditorService {
 
       const backups = dirContents
         .filter(x => x.match(RE_CONFIG_BACKUP))
-        .sort()
-        .reverse()
+        .sort((a, b) => {
+          const ta = Number.parseInt(a.split('.')[2], 10)
+          const tb = Number.parseInt(b.split('.')[2], 10)
+          return tb - ta
+        })
 
       // Move the last 100 to the new location
       for (const backupFileName of backups.splice(0, 100)) {
@@ -721,7 +960,7 @@ export class ConfigEditorService {
    * Generates a new random pin
    */
   public generatePin() {
-    let code: string | Array<any> = `${Math.floor(10000000 + Math.random() * 90000000)}`
+    let code: string | Array<any> = `${randomInt(10000000, 100000000)}`
     code = code.split('')
     code.splice(3, 0, '-')
     code.splice(6, 0, '-')
@@ -736,8 +975,8 @@ export class ConfigEditorService {
     const hexDigits = '0123456789ABCDEF'
     let username = '0E:'
     for (let i = 0; i < 5; i += 1) {
-      username += hexDigits.charAt(Math.round(Math.random() * 15))
-      username += hexDigits.charAt(Math.round(Math.random() * 15))
+      username += hexDigits.charAt(randomInt(0, 16))
+      username += hexDigits.charAt(randomInt(0, 16))
       if (i !== 4) {
         username += ':'
       }
@@ -862,13 +1101,13 @@ export class ConfigEditorService {
   }
 
   /**
-   * Get the Matter configuration from config.bridge.matter
-   * Returns null if Matter is not configured (disabled)
+   * Get the Matter configuration from config.bridge.matter.
+   * Returns null when Matter is not configured at all. When configured the
+   * block is returned as-is, including `enabled: false` for the in-place
+   * disabled state (callers check `enabled` to tell disabled from absent).
    */
   public async getMatterConfig(): Promise<MatterConfig | null> {
     const config = await this.getConfigFile()
-    // Return null if matter config doesn't exist (disabled)
-    // Return the config object if it exists (enabled)
     return config.bridge.matter || null
   }
 
@@ -883,6 +1122,55 @@ export class ConfigEditorService {
     config.bridge.matter = matterConfig
     await this.updateConfigFile(config)
     return matterConfig
+  }
+
+  /**
+   * Enable or disable Matter in place on the main bridge, without tearing down
+   * the config or commissioning storage. Mirrors setHapEnabled: disabling sets
+   * `bridge.matter.enabled = false` (block + storage preserved, so re-enabling
+   * keeps commissioning); enabling clears the flag. Requires Matter to already
+   * be configured — use updateMatterConfig to configure it from scratch, and
+   * deleteMatterConfig to fully remove it (and its storage).
+   */
+  public async setMatterEnabled(
+    enabled: boolean,
+    restart = true,
+    externalsOnly = false,
+  ): Promise<{ enabled: boolean, externalsOnly: boolean }> {
+    const config = await this.getConfigFile()
+    if (!config.bridge?.matter) {
+      throw new BadRequestException('Matter is not configured on the main bridge.')
+    }
+
+    const useExternalsOnly = this.configService.getFeatureFlags().protocolExternalsOnly === true
+    const currentlyEnabled = config.bridge.matter.enabled !== false
+    const currentlyExternalsOnly = config.bridge.matter.externalsOnly === true
+    const targetExternalsOnly = useExternalsOnly && !enabled && externalsOnly
+
+    if (enabled === currentlyEnabled && targetExternalsOnly === currentlyExternalsOnly) {
+      return { enabled, externalsOnly: currentlyExternalsOnly }
+    }
+
+    // Shutdown first so the running server doesn't see a partial config, unless
+    // the caller will trigger a (deferred) restart itself.
+    if (restart) {
+      await this.homebridgeIpcService.restartAndWaitForClose()
+    }
+    if (enabled) {
+      // Re-enable: omit the flag — present-without-`enabled` means enabled.
+      // externalsOnly must be cleared too (validation rejects enabled + externalsOnly).
+      delete config.bridge.matter.enabled
+      delete config.bridge.matter.externalsOnly
+    } else {
+      config.bridge.matter.enabled = false
+      if (targetExternalsOnly) {
+        config.bridge.matter.externalsOnly = true
+      } else {
+        delete config.bridge.matter.externalsOnly
+      }
+    }
+    await this.updateConfigFile(config)
+    return { enabled, externalsOnly: targetExternalsOnly }
   }
 
   /**
@@ -908,6 +1196,107 @@ export class ConfigEditorService {
   }
 
   /**
+   * Get whether HAP is enabled on the main bridge, plus nested HAP options
+   * supported by newer Homebridge versions.
+   *
+   * HAP is enabled by default; users opt out via either the legacy boolean
+   * form (`bridge.hap: false`, older Homebridge) or the nested form
+   * (`bridge.hap: { enabled: false, externalsOnly?: true,
+   * disableIdentifyingMaterial?: true }`, newer Homebridge versions).
+   * Reading tolerates both shapes; writing chooses the appropriate shape
+   * based on the applicable feature flags.
+   */
+  public async getHapEnabled(): Promise<{ enabled: boolean, externalsOnly: boolean, disableIdentifyingMaterial: boolean }> {
+    const config = await this.getConfigFile()
+    const hap = config.bridge?.hap
+    // Legacy: hap === false means disabled.
+    if (hap === false) {
+      return { enabled: false, externalsOnly: false, disableIdentifyingMaterial: false }
+    }
+    // Nested: { enabled: false } means disabled; other options are surfaced
+    // independently of the running version so manually-authored configs remain visible.
+    if (typeof hap === 'object' && hap !== null) {
+      const enabled = hap.enabled !== false
+      const externalsOnly = hap.externalsOnly === true
+      const disableIdentifyingMaterial = hap.disableIdentifyingMaterial === true
+      return { enabled, externalsOnly, disableIdentifyingMaterial }
+    }
+    return { enabled: true, externalsOnly: false, disableIdentifyingMaterial: false }
+  }
+
+  /**
+   * Enable or disable HAP on the main bridge.
+   *
+   * Writes either the boolean form or the nested object form based on the
+   * running Homebridge version. When disabling, the optional `externalsOnly`
+   * flag is honoured only when supported. `disableIdentifyingMaterial` is
+   * preserved when older UI clients omit it from a HAP enablement request.
+   *
+   * @param enabled - Whether HAP should be published.
+   * @param restart - Whether to restart Homebridge after the change (deferred to caller when false).
+   * @param externalsOnly - Optional. When `enabled: false`, additionally suppress the bridge accessory itself (externals still publish).
+   * @param disableIdentifyingMaterial - Optional. Whether HAP-NodeJS should omit username-derived identifying material from published names.
+   */
+  public async setHapEnabled(
+    enabled: boolean,
+    restart = true,
+    externalsOnly = false,
+    disableIdentifyingMaterial?: boolean,
+  ): Promise<{ enabled: boolean, externalsOnly: boolean, disableIdentifyingMaterial: boolean }> {
+    if (disableIdentifyingMaterial !== undefined && typeof disableIdentifyingMaterial !== 'boolean') {
+      throw new BadRequestException('HAP disableIdentifyingMaterial must be a boolean.')
+    }
+
+    const config = await this.getConfigFile()
+    const featureFlags = this.configService.getFeatureFlags()
+    const supportsExternalsOnly = featureFlags.protocolExternalsOnly === true
+    const supportsDisableIdentifyingMaterial = featureFlags.hapDisableIdentifyingMaterial === true
+    const useNestedShape = supportsExternalsOnly || supportsDisableIdentifyingMaterial
+    const currentHap = config.bridge?.hap
+    const currentDisableIdentifyingMaterial = typeof currentHap === 'object'
+      && currentHap !== null
+      && currentHap.disableIdentifyingMaterial === true
+    const targetDisableIdentifyingMaterial = supportsDisableIdentifyingMaterial
+      && (disableIdentifyingMaterial ?? currentDisableIdentifyingMaterial)
+    const targetExternalsOnly = supportsExternalsOnly && !enabled && externalsOnly
+
+    if (!enabled) {
+      // Shutdown first so the running server doesn't see a partial config, unless
+      // the caller will trigger a (deferred) restart itself.
+      if (restart) {
+        await this.homebridgeIpcService.restartAndWaitForClose()
+      }
+      if (useNestedShape) {
+        config.bridge.hap = {
+          enabled: false,
+          ...(targetExternalsOnly ? { externalsOnly: true } : {}),
+          ...(targetDisableIdentifyingMaterial ? { disableIdentifyingMaterial: true } : {}),
+        }
+      } else {
+        // Legacy runtime: externalsOnly is ignored (the runtime would reject the nested form).
+        config.bridge.hap = false
+      }
+      await this.updateConfigFile(config)
+    } else {
+      // Re-enable: clear enabled/externalsOnly while retaining the identifying
+      // material preference. If it is off, drop the property entirely so the
+      // default HAP behavior takes effect.
+      if (targetDisableIdentifyingMaterial) {
+        config.bridge.hap = { disableIdentifyingMaterial: true }
+        await this.updateConfigFile(config)
+      } else if (currentHap === false || (typeof currentHap === 'object' && currentHap !== null)) {
+        delete config.bridge.hap
+        await this.updateConfigFile(config)
+      }
+    }
+    return {
+      enabled,
+      externalsOnly: targetExternalsOnly,
+      disableIdentifyingMaterial: targetDisableIdentifyingMaterial,
+    }
+  }
+
+  /**
    * Validate Matter configuration
    * @param matterConfig - The Matter configuration to validate
    * @throws BadRequestException if configuration is invalid
@@ -928,6 +1317,11 @@ export class ConfigEditorService {
       if ([5353, 8080, 8443].includes(matterConfig.port)) {
         throw new BadRequestException('Port 5353, 8080, and 8443 are reserved and cannot be used')
       }
+    }
+
+    // Validate disableIpv4
+    if (matterConfig.disableIpv4 !== undefined && typeof matterConfig.disableIpv4 !== 'boolean') {
+      throw new BadRequestException('disableIpv4 must be a boolean')
     }
   }
 }

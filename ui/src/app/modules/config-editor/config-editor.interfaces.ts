@@ -6,12 +6,18 @@ export interface PluginChildBridge {
   manufacturer?: string
   model?: string
   firmwareRevision?: string
+  hap?: boolean | {
+    enabled?: boolean
+    externalsOnly?: boolean
+    disableIdentifyingMaterial?: boolean
+  }
   env?: {
     DEBUG?: string
     NODE_OPTIONS?: string
   }
   matter?: {
     port?: number
+    disableIpv4?: boolean
   }
 }
 
@@ -40,6 +46,11 @@ export interface HomebridgeConfig {
     manufacturer?: string
     model?: string
     firmwareRevision?: string
+    hap?: boolean | {
+      enabled?: boolean
+      externalsOnly?: boolean
+      disableIdentifyingMaterial?: boolean
+    }
     matter?: {
       port?: number
     }

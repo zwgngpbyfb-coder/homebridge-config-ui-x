@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, createEnvironmentInjector, EnvironmentInjector, inject, OnInit, signal } from '@angular/core'
+import { ChangeDetectionStrategy, Component, createEnvironmentInjector, EnvironmentInjector, inject, OnDestroy, OnInit, signal } from '@angular/core'
 import { Router, RouterOutlet } from '@angular/router'
 import { NgbModal } from '@ng-bootstrap/ng-bootstrap/modal'
 import { TranslateService } from '@ngx-translate/core'
@@ -24,7 +24,7 @@ import { environment } from '@/environments/environment'
   styleUrl: './layout.component.scss',
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
-export class LayoutComponent implements OnInit {
+export class LayoutComponent implements OnInit, OnDestroy {
   // Injected dependencies
   private injector = inject(EnvironmentInjector)
   private $auth = inject(AuthService)
@@ -36,6 +36,7 @@ export class LayoutComponent implements OnInit {
 
   // Other properties
   private io!: IoNamespace
+  private lastReconnectCheck = 0
 
   // Signals
   public readonly sidebarExpanded = signal(false)
@@ -43,10 +44,33 @@ export class LayoutComponent implements OnInit {
   public ngOnInit(): void {
     this.io = this.$ws.connectToNamespace('app')
     this.io.socket.on('reconnect', () => {
+      // Cooldown between checkToken calls. On a rolling restart the
+      // socket can flap several times within a few seconds — each
+      // flap firing checkToken meant a 401 storm against a backend
+      // that's still starting up, and any one of those 401s reloads
+      // the page through the new auth-error interceptor. The loop
+      // self-perpetuates after reload because the fresh socket
+      // immediately reconnects too. Throttle to once every 5 s.
+      const now = Date.now()
+      if (now - this.lastReconnectCheck < 5000) {
+        return
+      }
+      this.lastReconnectCheck = now
       void this.$auth.checkToken()
     })
 
     void this.compareServerUiVersion()
+  }
+
+  public ngOnDestroy(): void {
+    // Detach the reconnect handler and tear down the cached `app`
+    // namespace socket. Without this, logout-then-login would mount a
+    // fresh LayoutComponent that registers a second reconnect listener
+    // on top of the old one, so a single reconnect would fire
+    // `checkToken` twice. Same hazard for navigation patterns that
+    // remount the layout (some routes lazy-load and detach the shell).
+    this.io?.socket?.removeAllListeners('reconnect')
+    this.io?.end?.()
   }
 
   private async compareServerUiVersion(): Promise<void> {
@@ -73,6 +97,10 @@ export class LayoutComponent implements OnInit {
       const ref = this.$modal.open(ConfirmComponent, {
         size: 'lg',
         backdrop: 'static',
+        // Block ESC. This is the "server restart required" modal — letting
+        // it dismiss silently leaves the user looking at a half-broken UI
+        // that the version-mismatch path was about to walk them through.
+        keyboard: false,
         injector,
       })
 

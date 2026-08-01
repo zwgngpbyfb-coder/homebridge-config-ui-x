@@ -92,6 +92,47 @@ describe('StatusGateway (e2e)', () => {
     })
   })
 
+  describe('Dashboard Init', () => {
+    const mockLayout = [{ widget: 'cpu', order: 1 }] as any
+
+    it('returns just the layout on non-Raspberry-Pi hosts', async () => {
+      vi.spyOn(statusService, 'getDashboardLayout').mockResolvedValue(mockLayout)
+      Object.defineProperty(configService, 'runningOnRaspberryPi', { value: false, configurable: true })
+
+      const result = await statusGateway.getDashboardInit() as any
+      expect(result.layout).toEqual(mockLayout)
+      expect(result).not.toHaveProperty('rpiThrottled')
+    })
+
+    it('attaches rpiThrottled on Raspberry-Pi hosts', async () => {
+      const mockRpi = { underVoltage: false, throttled: false }
+      vi.spyOn(statusService, 'getDashboardLayout').mockResolvedValue(mockLayout)
+      vi.spyOn(statusService, 'getRaspberryPiThrottledStatus').mockResolvedValue(mockRpi as any)
+      Object.defineProperty(configService, 'runningOnRaspberryPi', { value: true, configurable: true })
+
+      const result = await statusGateway.getDashboardInit() as any
+      expect(result.layout).toEqual(mockLayout)
+      expect(result.rpiThrottled).toEqual(mockRpi)
+    })
+
+    it('swallows Raspberry-Pi IPC failures and still returns the layout', async () => {
+      vi.spyOn(statusService, 'getDashboardLayout').mockResolvedValue(mockLayout)
+      vi.spyOn(statusService, 'getRaspberryPiThrottledStatus').mockRejectedValue(new Error('vcgencmd down'))
+      Object.defineProperty(configService, 'runningOnRaspberryPi', { value: true, configurable: true })
+
+      const result = await statusGateway.getDashboardInit() as any
+      expect(result.layout).toEqual(mockLayout)
+      expect(result).not.toHaveProperty('rpiThrottled')
+    })
+
+    it('returns a WsException when layout retrieval itself fails', async () => {
+      vi.spyOn(statusService, 'getDashboardInit').mockRejectedValue(new Error('layout down'))
+
+      const result = await statusGateway.getDashboardInit()
+      expect((result as any).message).toBe('layout down')
+    })
+  })
+
   describe('Version Checks', () => {
     it('should return homebridge version info', async () => {
       const mockPackage = { name: 'homebridge', installedVersion: '1.7.0', latestVersion: '1.8.0', updateAvailable: true }
@@ -206,6 +247,115 @@ describe('StatusGateway (e2e)', () => {
 
       const result = await statusGateway.getOutOfDatePlugins()
       expect((result as any).message).toBe('plugins error')
+    })
+  })
+
+  describe('Version Overview', () => {
+    const mockServerInfo = {
+      serviceUser: 'tester',
+      homebridgeRunningInDocker: false,
+      nodeVersion: 'v22.0.0',
+    } as any
+    const mockNode = { currentVersion: 'v22.0.0', latestVersion: 'v22.0.0', updateAvailable: false } as any
+    const mockHomebridge = { name: 'homebridge', installedVersion: '2.0.0', latestVersion: '2.0.0', updateAvailable: false } as any
+    const mockHomebridgeUi = { name: 'homebridge-config-ui-x', installedVersion: '5.0.0' } as any
+    const mockOutOfDatePlugins = [{ name: 'homebridge-test', installedVersion: '1.0.0', latestVersion: '2.0.0' }] as any
+    const mockHbV2ReadyPlugins = [
+      { name: 'homebridge-config-ui-x', engines: { homebridge: '^1.6.0 || ^2.0.0' } },
+      { name: 'homebridge-foo', engines: { homebridge: '^2.0.0' } },
+      { name: 'homebridge-bar', engines: { homebridge: '>=2.0.0-beta.0' } },
+    ] as any
+
+    const mockAllForHappyPath = () => {
+      vi.spyOn(statusService, 'getHomebridgeServerInfo').mockResolvedValue(mockServerInfo)
+      vi.spyOn(statusService, 'getNodeVersionInfo').mockResolvedValue(mockNode)
+      vi.spyOn(pluginsService, 'getHomebridgePackage').mockResolvedValue(mockHomebridge)
+      vi.spyOn(pluginsService, 'getHomebridgeUiPackage').mockResolvedValue(mockHomebridgeUi)
+      vi.spyOn(pluginsService, 'getOutOfDatePlugins').mockResolvedValue(mockOutOfDatePlugins)
+      vi.spyOn(pluginsService, 'getInstalledPlugins').mockResolvedValue(mockHbV2ReadyPlugins)
+    }
+
+    it('should return all version fields on happy path', async () => {
+      mockAllForHappyPath()
+
+      const result = await statusGateway.getVersionOverview() as any
+      expect(result.serverInfo).toEqual(mockServerInfo)
+      expect(result.node).toEqual(mockNode)
+      expect(result.homebridge).toEqual(mockHomebridge)
+      expect(result.homebridgeUi).toEqual(mockHomebridgeUi)
+      expect(result.outOfDatePlugins).toEqual(mockOutOfDatePlugins)
+      expect(result.docker).toBeNull()
+      expect(result.hbV2Ready).toBe(true)
+    })
+
+    it('should return docker details when running in docker', async () => {
+      const mockDocker = { currentVersion: '2024-01-01', latestVersion: '2024-02-01', updateAvailable: true, latestReleaseBody: '' }
+      vi.spyOn(statusService, 'getHomebridgeServerInfo').mockResolvedValue({ ...mockServerInfo, homebridgeRunningInDocker: true })
+      vi.spyOn(statusService, 'getNodeVersionInfo').mockResolvedValue(mockNode)
+      vi.spyOn(pluginsService, 'getHomebridgePackage').mockResolvedValue(mockHomebridge)
+      vi.spyOn(pluginsService, 'getHomebridgeUiPackage').mockResolvedValue(mockHomebridgeUi)
+      vi.spyOn(pluginsService, 'getOutOfDatePlugins').mockResolvedValue(mockOutOfDatePlugins)
+      vi.spyOn(pluginsService, 'getInstalledPlugins').mockResolvedValue(mockHbV2ReadyPlugins)
+      vi.spyOn(statusService, 'getDockerDetails').mockResolvedValue(mockDocker as any)
+
+      const result = await statusGateway.getVersionOverview() as any
+      expect(result.docker).toEqual(mockDocker)
+    })
+
+    it('should null individual fields when their source rejects', async () => {
+      vi.spyOn(statusService, 'getHomebridgeServerInfo').mockResolvedValue(mockServerInfo)
+      vi.spyOn(statusService, 'getNodeVersionInfo').mockRejectedValue(new Error('node down'))
+      vi.spyOn(pluginsService, 'getHomebridgePackage').mockResolvedValue(mockHomebridge)
+      vi.spyOn(pluginsService, 'getHomebridgeUiPackage').mockRejectedValue(new Error('ui down'))
+      vi.spyOn(pluginsService, 'getOutOfDatePlugins').mockRejectedValue(new Error('outdated down'))
+      vi.spyOn(pluginsService, 'getInstalledPlugins').mockResolvedValue(mockHbV2ReadyPlugins)
+
+      const result = await statusGateway.getVersionOverview() as any
+      expect(result.node).toBeNull()
+      expect(result.homebridgeUi).toBeNull()
+      expect(result.outOfDatePlugins).toEqual([])
+      // Survivors still present
+      expect(result.serverInfo).toEqual(mockServerInfo)
+      expect(result.homebridge).toEqual(mockHomebridge)
+      expect(result.hbV2Ready).toBe(true)
+    })
+
+    it('should return hbV2Ready=false when any non-ui plugin lacks a v2 engine constraint', async () => {
+      vi.spyOn(statusService, 'getHomebridgeServerInfo').mockResolvedValue(mockServerInfo)
+      vi.spyOn(statusService, 'getNodeVersionInfo').mockResolvedValue(mockNode)
+      vi.spyOn(pluginsService, 'getHomebridgePackage').mockResolvedValue(mockHomebridge)
+      vi.spyOn(pluginsService, 'getHomebridgeUiPackage').mockResolvedValue(mockHomebridgeUi)
+      vi.spyOn(pluginsService, 'getOutOfDatePlugins').mockResolvedValue([])
+      vi.spyOn(pluginsService, 'getInstalledPlugins').mockResolvedValue([
+        { name: 'homebridge-foo', engines: { homebridge: '^2.0.0' } },
+        { name: 'homebridge-bar', engines: { homebridge: '^1.6.0' } },
+      ] as any)
+
+      const result = await statusGateway.getVersionOverview() as any
+      expect(result.hbV2Ready).toBe(false)
+    })
+
+    it('should ignore homebridge-config-ui-x in hbV2Ready computation', async () => {
+      vi.spyOn(statusService, 'getHomebridgeServerInfo').mockResolvedValue(mockServerInfo)
+      vi.spyOn(statusService, 'getNodeVersionInfo').mockResolvedValue(mockNode)
+      vi.spyOn(pluginsService, 'getHomebridgePackage').mockResolvedValue(mockHomebridge)
+      vi.spyOn(pluginsService, 'getHomebridgeUiPackage').mockResolvedValue(mockHomebridgeUi)
+      vi.spyOn(pluginsService, 'getOutOfDatePlugins').mockResolvedValue([])
+      vi.spyOn(pluginsService, 'getInstalledPlugins').mockResolvedValue([
+        // UI plugin without a v2 range — must NOT block hbV2Ready
+        { name: 'homebridge-config-ui-x', engines: { homebridge: '^1.6.0' } },
+        { name: 'homebridge-foo', engines: { homebridge: '^2.0.0' } },
+      ] as any)
+
+      const result = await statusGateway.getVersionOverview() as any
+      expect(result.hbV2Ready).toBe(true)
+    })
+
+    it('should return WsException when the aggregator itself throws', async () => {
+      vi.spyOn(statusService, 'getVersionOverview').mockRejectedValue(new Error('overview error'))
+
+      const result = await statusGateway.getVersionOverview()
+      expect((result as any).message).toBe('overview error')
     })
   })
 
@@ -342,6 +492,11 @@ describe('StatusGateway (e2e)', () => {
 
   describe('Raspberry Pi Throttled Status', () => {
     it('should return WsException when not on Raspberry Pi', async () => {
+      // Earlier tests in this file set runningOnRaspberryPi=true via
+      // Object.defineProperty without cleanup, so explicitly assert the
+      // non-Pi state here rather than relying on the default value.
+      Object.defineProperty(configService, 'runningOnRaspberryPi', { value: false, configurable: true })
+
       const result = await statusGateway.getRaspberryPiThrottledStatus()
       // Not running on a Raspberry Pi in test, so should return WsException
       expect((result as any).message).toBeDefined()

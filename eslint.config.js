@@ -168,6 +168,10 @@ export default antfu(
         useTabs: false,
       }],
       'style/no-multiple-empty-lines': 'off',
+      // antfu's base config enables `style/spaced-comment` for JS comments, but
+      // it falsely matches HTML `<!-- ... -->` and demanded `<! -- ... - ->`,
+      // which renders as visible text. Turn off for templates.
+      'style/spaced-comment': 'off',
     },
   }))
   .append({
@@ -184,6 +188,12 @@ export default antfu(
       'test/no-mocks-import': 'error',
       'test/no-standalone-expect': 'error',
       'test/no-unneeded-async-expect-function': 'error',
+      'test/padding-around-before-each-blocks': 'error',
+      'test/padding-around-after-each-blocks': 'error',
+      'test/padding-around-before-all-blocks': 'error',
+      'test/padding-around-after-all-blocks': 'error',
+      'test/padding-around-describe-blocks': 'error',
+      'test/padding-around-test-blocks': 'error',
       'test/prefer-called-exactly-once-with': 'error',
       'test/require-local-test-context-for-concurrent-snapshots': 'error',
       'test/valid-describe-callback': 'error',

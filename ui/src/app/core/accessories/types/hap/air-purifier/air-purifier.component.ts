@@ -1,3 +1,4 @@
+import { LowerCasePipe } from '@angular/common'
 import { ChangeDetectionStrategy, Component, createEnvironmentInjector, EnvironmentInjector, inject, input, OnInit } from '@angular/core'
 import { NgbModal } from '@ng-bootstrap/ng-bootstrap/modal'
 import { TranslatePipe } from '@ngx-translate/core'
@@ -12,6 +13,7 @@ import { LongClickDirective } from '@/app/core/directives/long-click.directive'
   selector: 'app-air-purifier',
   imports: [
     LongClickDirective,
+    LowerCasePipe,
     TranslatePipe,
   ],
   standalone: true,
@@ -87,5 +89,17 @@ export class AirPurifierComponent implements OnInit {
         injector: modalInjector,
       })
     }
+  }
+
+  public hasCurrentConsumption(): boolean {
+    return 'Consumption' in this.service().values
+  }
+
+  public currentConsumption(): number | undefined {
+    if (!this.hasCurrentConsumption()) {
+      return undefined
+    }
+
+    return this.service().values.Consumption
   }
 }

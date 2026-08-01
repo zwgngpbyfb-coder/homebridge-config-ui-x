@@ -5,16 +5,22 @@ import { NgbModal } from '@ng-bootstrap/ng-bootstrap/modal'
 import { TranslateService } from '@ngx-translate/core'
 import { ToastrService } from 'ngx-toastr'
 
+import { TtlCacheService } from '@/app/core/caching/ttl-cache.service'
 import { ApiService } from '@/app/core/communication/api.service'
 import { RestartChildBridgesComponent } from '@/app/core/components/restart-child-bridges/restart-child-bridges.component'
 import { RestartHomebridgeComponent } from '@/app/core/components/restart-homebridge/restart-homebridge.component'
 import { RESTART_CHILD_BRIDGES_MODAL_DATA } from '@/app/core/modal-data-tokens'
+import { HttpErrorService } from '@/app/core/utilities/http-error.service'
+
+const CACHE_KEY = 'status-child-bridges'
 
 @Injectable({
   providedIn: 'root',
 })
 export class ChildBridgesService {
   private $api = inject(ApiService)
+  private $cache = inject(TtlCacheService)
+  private $errors = inject(HttpErrorService)
   private $modal = inject(NgbModal)
   private $toastr = inject(ToastrService)
   private $translate = inject(TranslateService)
@@ -26,6 +32,20 @@ export class ChildBridgesService {
    */
   public async openCorrectRestartModalForPlugin(pluginName: string) {
     const childBridges = await this.getChildBridgesForPlugin(pluginName)
+    this.openCorrectRestartModalWithBridges(childBridges)
+  }
+
+  /**
+   * Variant of `openCorrectRestartModalForPlugin` that uses a caller-supplied
+   * bridge list — the config-editor mutation endpoints now return
+   * `affectedBridges` inline (Phase 7), so callers no longer need to make
+   * a separate `/status/homebridge/child-bridges` round-trip.
+   */
+  public openCorrectRestartModalWithBridges(childBridges: ChildBridge[] = []) {
+    // Default to [] so callers passing through an absent `affectedBridges`
+    // field (e.g. when the wrapped restart-info endpoint failed) fall
+    // through to the full-Homebridge restart prompt instead of throwing
+    // and silently losing the restart-required notice altogether.
     if (childBridges.length) {
       const injector = createEnvironmentInjector([{
         provide: RESTART_CHILD_BRIDGES_MODAL_DATA,
@@ -41,14 +61,27 @@ export class ChildBridgesService {
       this.$modal.open(RestartChildBridgesComponent, {
         size: 'lg',
         backdrop: 'static',
+        keyboard: false,
         injector,
       })
     } else {
       this.$modal.open(RestartHomebridgeComponent, {
         size: 'lg',
         backdrop: 'static',
+        keyboard: false,
       })
     }
+  }
+
+  /**
+   * Gets the full list of child bridges, cached.
+   */
+  public getAll(): Promise<ChildBridge[]> {
+    return this.$cache.get<ChildBridge[]>(CACHE_KEY, () => this.$api.get<ChildBridge[]>('/status/homebridge/child-bridges'))
+  }
+
+  public invalidate(): void {
+    this.$cache.invalidate(CACHE_KEY)
   }
 
   /**
@@ -58,11 +91,11 @@ export class ChildBridgesService {
    */
   private async getChildBridgesForPlugin(pluginName: string): Promise<ChildBridge[]> {
     try {
-      const data: ChildBridge[] = await this.$api.get('/status/homebridge/child-bridges') as ChildBridge[]
+      const data = await this.getAll()
       return data.filter(bridge => pluginName === bridge.plugin)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       return []
     }
   }

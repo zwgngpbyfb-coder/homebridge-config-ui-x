@@ -16,6 +16,26 @@ import { ConfigService } from '../../src/core/config/config.service.js'
 import { LinuxModule } from '../../src/modules/platform-tools/linux/linux.module.js'
 import { LinuxService } from '../../src/modules/platform-tools/linux/linux.service.js'
 
+// Several tests below restore the real LinuxService implementation and call it
+// with the default `sudo -n shutdown -r now` / `-h now` / apt-get commands. On a
+// CI runner with passwordless sudo those commands actually execute, halting the
+// runner mid-suite (exit 143, "runner has received a shutdown signal"). Stub the
+// process-spawning primitives so the command-building + return-shape logic still
+// runs and is asserted, but nothing is ever shelled out.
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>()
+  return {
+    ...actual,
+    spawn: vi.fn(() => ({ on: vi.fn() })),
+    exec: vi.fn((_command: string, callback?: (...args: any[]) => void) => {
+      if (typeof callback === 'function') {
+        callback(null, '', '')
+      }
+      return { on: vi.fn() }
+    }),
+  }
+})
+
 describe('PlatformToolsLinux (e2e)', () => {
   let app: NestFastifyApplication
 
@@ -24,6 +44,7 @@ describe('PlatformToolsLinux (e2e)', () => {
   let authorization: string
   let restartHostFn: Mock
   let shutdownHostFn: Mock
+  let updateAptPackageFn: Mock
   let linuxService: LinuxService
 
   beforeAll(async () => {
@@ -62,8 +83,10 @@ describe('PlatformToolsLinux (e2e)', () => {
     // Setup mock functions
     restartHostFn = vi.fn()
     shutdownHostFn = vi.fn()
+    updateAptPackageFn = vi.fn()
     linuxService.restartHost = restartHostFn as any
     linuxService.shutdownHost = shutdownHostFn as any
+    linuxService.updateAptPackage = updateAptPackageFn as any
 
     // Get auth token before each test
     authorization = `bearer ${(await app.inject({
@@ -102,6 +125,19 @@ describe('PlatformToolsLinux (e2e)', () => {
     expect(shutdownHostFn).toHaveBeenCalled()
   })
 
+  it('PUT /platform-tools/linux/update-apt-package', async () => {
+    const res = await app.inject({
+      method: 'PUT',
+      path: '/platform-tools/linux/update-apt-package',
+      headers: {
+        authorization,
+      },
+    })
+
+    expect(res.statusCode).toBe(200)
+    expect(updateAptPackageFn).toHaveBeenCalled()
+  })
+
   it('restartHost returns correct shape with default command', () => {
     // Restore the real implementation
     linuxService.restartHost = LinuxService.prototype.restartHost.bind(linuxService)
@@ -123,6 +159,24 @@ describe('PlatformToolsLinux (e2e)', () => {
     expect(result).toEqual({
       ok: true,
       command: ['sudo -n shutdown -h now'],
+    })
+  })
+
+  it('updateAptPackage returns correct shape with default command', () => {
+    // Restore the real implementation
+    linuxService.updateAptPackage = LinuxService.prototype.updateAptPackage.bind(linuxService)
+
+    const configService = app.get(ConfigService)
+    configService.runningInPackageMode = true
+
+    const result = linuxService.updateAptPackage()
+
+    expect(result).toEqual({
+      ok: true,
+      command: [
+        'sudo -n HOMEBRIDGE_CONFIG_UI_TERMINAL=0 /usr/bin/apt-get update',
+        'sudo -n HOMEBRIDGE_CONFIG_UI_TERMINAL=0 /usr/bin/apt-get install --only-upgrade -y homebridge',
+      ],
     })
   })
 

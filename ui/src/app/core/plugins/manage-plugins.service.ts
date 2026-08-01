@@ -12,6 +12,7 @@ import {
   MANAGE_VERSION_MODAL_DATA,
   PLUGIN_BRIDGE_MODAL_DATA,
   PLUGIN_COMPATIBILITY_MODAL_DATA,
+  PLUGIN_EXTERNALS_MODAL_DATA,
   PLUGIN_MODAL_DATA,
   RESET_ACCESSORIES_MODAL_DATA,
   SWITCH_TO_SCOPED_MODAL_DATA,
@@ -19,16 +20,18 @@ import {
 } from '@/app/core/modal-data-tokens'
 import { CustomPluginsService } from '@/app/core/plugins/custom-plugins/custom-plugins.service'
 import { ManagePluginComponent } from '@/app/core/plugins/manage-plugin/manage-plugin.component'
-import { ChildBridge, Plugin } from '@/app/core/plugins/manage-plugins.interfaces'
+import { ChildBridge, Plugin, PluginEditorContext } from '@/app/core/plugins/manage-plugins.interfaces'
 import { ManageVersionComponent } from '@/app/core/plugins/manage-version/manage-version.component'
 import { ManualConfigComponent } from '@/app/core/plugins/manual-config/manual-config.component'
 import { PluginBridgeComponent } from '@/app/core/plugins/plugin-bridge/plugin-bridge.component'
 import { PluginCompatibilityComponent } from '@/app/core/plugins/plugin-compatibility/plugin-compatibility.component'
 import { PluginConfigComponent } from '@/app/core/plugins/plugin-config/plugin-config.component'
+import { PluginExternalsComponent } from '@/app/core/plugins/plugin-externals/plugin-externals.component'
 import { ResetAccessoriesComponent } from '@/app/core/plugins/reset-accessories/reset-accessories.component'
 import { SwitchToScopedComponent } from '@/app/core/plugins/switch-to-scoped/switch-to-scoped.component'
 import { UninstallPluginComponent } from '@/app/core/plugins/uninstall-plugin/uninstall-plugin.component'
 import { SettingsService } from '@/app/core/ui/settings.service'
+import { HttpErrorService } from '@/app/core/utilities/http-error.service'
 
 @Injectable({
   providedIn: 'root',
@@ -37,6 +40,7 @@ export class ManagePluginsService {
   private $api = inject(ApiService)
   private $modal = inject(NgbModal)
   private $customPluginsService = inject(CustomPluginsService)
+  private $errors = inject(HttpErrorService)
   private $settings = inject(SettingsService)
   private $toastr = inject(ToastrService)
   private $translate = inject(TranslateService)
@@ -74,10 +78,16 @@ export class ManagePluginsService {
 
       // Handle just-installed action
       if (result?.action === 'just-installed' && result?.plugin) {
+        // /auth/settings only re-runs on login + full HB restart + UI plugin
+        // save, so the cached flag stays false after the first install until
+        // the next reload. Flip it locally so the Accessories empty-state and
+        // other consumers see the new plugin immediately.
+        this.$settings.env.hasInstalledPlugins = true
         if (result.plugin.isConfigured) {
           this.$modal.open(RestartHomebridgeComponent, {
             size: 'lg',
             backdrop: 'static',
+            keyboard: false,
           })
         } else {
           await this.settings(result.plugin)
@@ -89,6 +99,15 @@ export class ManagePluginsService {
   }
 
   async uninstallPlugin(plugin: Plugin, childBridges: ChildBridge[]) {
+    // Preload alias via editor-context so the modal doesn't have to
+    // refetch it (used to determine dynamic-platform behaviour).
+    let editorContext: PluginEditorContext | undefined
+    try {
+      editorContext = await this.loadEditorContext(plugin.name)
+    } catch (error) {
+      console.error(error)
+    }
+
     const injector = createEnvironmentInjector([{
       provide: UNINSTALL_PLUGIN_MODAL_DATA,
       useValue: {
@@ -97,6 +116,7 @@ export class ManagePluginsService {
         action: 'Uninstall',
         keepOrphans: this.$settings.keepOrphans,
         onRefreshPluginList: () => this.pluginListRefreshSubject.next(),
+        editorContext,
       },
     }], this.injector)
 
@@ -158,6 +178,7 @@ export class ManagePluginsService {
           this.$modal.open(RestartHomebridgeComponent, {
             size: 'lg',
             backdrop: 'static',
+            keyboard: false,
           })
         } else {
           await this.settings(result.plugin)
@@ -238,17 +259,18 @@ export class ManagePluginsService {
    * @param justInstalled
    */
   async bridgeSettings(plugin: Plugin, justInstalled = false) {
-    // Load the plugins schema
-    let schema: any
-    if (plugin.settingsSchema) {
-      try {
-        schema = await this.loadConfigSchema(plugin.name)
-      } catch (error) {
-        console.error(error)
-        this.$toastr.error(this.$translate.instant('plugins.toast_failed_to_load_plugin_schema'), this.$translate.instant('toast.title_error'))
-        return
-      }
+    // Single aggregated fetch — replaces the historical schema + alias +
+    // config + child-bridges fan-out that fired once the modal opened.
+    let editorContext: PluginEditorContext | undefined
+    try {
+      editorContext = await this.loadEditorContext(plugin.name)
+    } catch (error) {
+      console.error(error)
+      this.$toastr.error(this.$translate.instant('plugins.toast_failed_to_load_plugin_schema'), this.$translate.instant('toast.title_error'))
+      return
     }
+
+    const schema = plugin.settingsSchema ? editorContext.configSchema : undefined
 
     const injector = createEnvironmentInjector([{
       provide: PLUGIN_BRIDGE_MODAL_DATA,
@@ -256,6 +278,7 @@ export class ManagePluginsService {
         schema,
         plugin,
         justInstalled,
+        editorContext,
       },
     }], this.injector)
 
@@ -276,29 +299,50 @@ export class ManagePluginsService {
   }
 
   /**
+   * Open the external-accessories modal — shows QR codes for accessories the plugin
+   * has published with their own setup code (HAP or Matter).
+   * @param plugin
+   */
+  async externalAccessories(plugin: Plugin) {
+    const injector = createEnvironmentInjector([{
+      provide: PLUGIN_EXTERNALS_MODAL_DATA,
+      useValue: { plugin },
+    }], this.injector)
+
+    const ref = this.$modal.open(PluginExternalsComponent, {
+      size: 'lg',
+      backdrop: 'static',
+      injector,
+    })
+
+    try {
+      await ref.result
+    } catch (error) { /* modal was dismissed */ }
+  }
+
+  /**
    * Open the plugin settings modal
    * @param plugin
    */
   async settings(plugin: Plugin) {
-    // Load the plugins schema
-    let schema: any
-    if (plugin.settingsSchema) {
-      try {
-        schema = await this.loadConfigSchema(plugin.name)
-      } catch (error) {
-        console.error(error)
-        this.$toastr.error(this.$translate.instant('plugins.toast_failed_to_load_plugin_schema'), this.$translate.instant('toast.title_error'))
-        return
-      }
+    let editorContext: PluginEditorContext | undefined
+    try {
+      editorContext = await this.loadEditorContext(plugin.name)
+    } catch (error) {
+      console.error(error)
+      this.$toastr.error(this.$translate.instant('plugins.toast_failed_to_load_plugin_schema'), this.$translate.instant('toast.title_error'))
+      return
     }
+
+    const schema = plugin.settingsSchema ? editorContext.configSchema : undefined
 
     // Open the custom ui if the plugin has one
     if (schema && schema.customUi) {
-      return this.$customPluginsService.openCustomSettingsUi(plugin, schema)
+      return this.$customPluginsService.openCustomSettingsUi(plugin, schema, editorContext)
     }
 
     if (this.$customPluginsService.plugins[plugin.name]) {
-      return this.$customPluginsService.openSettings(plugin, schema)
+      return this.$customPluginsService.openSettings(plugin, schema, editorContext)
     }
 
     // Open the standard ui
@@ -307,6 +351,7 @@ export class ManagePluginsService {
       useValue: {
         schema,
         plugin,
+        editorContext,
       },
     }], this.injector)
 
@@ -326,21 +371,21 @@ export class ManagePluginsService {
    * Open the JSON config modal
    */
   async jsonEditor(plugin: Plugin) {
-    // Load the plugins schema
-    let schema: any
-    if (plugin.settingsSchema) {
-      try {
-        schema = await this.loadConfigSchema(plugin.name)
-      } catch (error) {
-        console.error(error)
-      }
+    let editorContext: PluginEditorContext | undefined
+    try {
+      editorContext = await this.loadEditorContext(plugin.name)
+    } catch (error) {
+      console.error(error)
     }
+
+    const schema = plugin.settingsSchema ? editorContext?.configSchema : undefined
 
     const injector = createEnvironmentInjector([{
       provide: PLUGIN_MODAL_DATA,
       useValue: {
         schema,
         plugin,
+        editorContext,
       },
     }], this.injector)
 
@@ -369,7 +414,7 @@ export class ManagePluginsService {
       }
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       return false
     }
 
@@ -401,8 +446,15 @@ export class ManagePluginsService {
     return true
   }
 
-  private async loadConfigSchema(pluginName: string) {
-    return this.$api.get(`/plugins/config-schema/${encodeURIComponent(pluginName)}`)
+  /**
+   * Fetch the aggregated editor-context payload (alias + config schema +
+   * existing config blocks + child bridges) used to populate plugin
+   * settings modals. Replaces the historical fan-out of four separate
+   * calls per modal open. Returns `configSchema: null` for schema-less
+   * plugins.
+   */
+  public async loadEditorContext(pluginName: string): Promise<PluginEditorContext> {
+    return this.$api.get(`/plugins/${encodeURIComponent(pluginName)}/editor-context`)
   }
 
   /**

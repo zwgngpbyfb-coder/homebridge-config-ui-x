@@ -3,7 +3,6 @@ import type { TestingModule } from '@nestjs/testing'
 
 import type { UserDto } from '../../src/modules/users/users.dto.js'
 
-import { EventEmitter } from 'node:events'
 import { resolve } from 'node:path'
 import process from 'node:process'
 
@@ -11,12 +10,9 @@ import { ValidationPipe } from '@nestjs/common'
 import { FastifyAdapter } from '@nestjs/platform-fastify'
 import { Test } from '@nestjs/testing'
 import { copy, readJson, remove } from 'fs-extra'
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 import { ConfigService } from '../../src/core/config/config.service.js'
-import { Logger } from '../../src/core/logger/logger.service.js'
-import { BackupService } from '../../src/modules/backup/backup.service.js'
-import { SetupWizardGateway } from '../../src/modules/setup-wizard/setup-wizard.gateway.js'
 import { SetupWizardModule } from '../../src/modules/setup-wizard/setup-wizard.module.js'
 
 describe('SetupWizard (e2e)', () => {
@@ -199,63 +195,54 @@ describe('SetupWizard (e2e)', () => {
     expect(res.statusCode).toBe(403)
   })
 
-  describe('SetupWizardGateway (direct instantiation)', () => {
-    let setupWizardGateway: SetupWizardGateway
-    let mockBackupService: Partial<BackupService>
-    let client: EventEmitter
+  it('POST /create-first-user (rejects empty body)', async () => {
+    configService.setupWizardComplete = false
 
-    beforeEach(() => {
-      mockBackupService = {
-        restoreFromBackup: vi.fn(),
-        restoreHbfxBackup: vi.fn(),
-      }
-
-      const mockLogger = { error: vi.fn(), log: vi.fn(), warn: vi.fn(), debug: vi.fn() } as any
-
-      setupWizardGateway = new SetupWizardGateway(
-        mockBackupService as BackupService,
-        mockLogger as Logger,
-      )
-
-      client = new EventEmitter()
-      vi.spyOn(client, 'emit')
+    const res = await app.inject({
+      method: 'POST',
+      path: '/setup-wizard/create-first-user',
+      payload: {},
     })
 
-    it('do-restore should delegate to backupService.restoreFromBackup', async () => {
-      (mockBackupService.restoreFromBackup as any).mockResolvedValue({ status: 0 })
+    expect(res.statusCode).toBe(400)
+  })
 
-      const result = await setupWizardGateway.doRestore(client)
+  it('POST /create-first-user (rejects when username is missing)', async () => {
+    configService.setupWizardComplete = false
 
-      expect(mockBackupService.restoreFromBackup).toHaveBeenCalledWith(client)
-      expect(result).toEqual({ status: 0 })
+    const res = await app.inject({
+      method: 'POST',
+      path: '/setup-wizard/create-first-user',
+      payload: { name: 'Admin', password: 'pw' },
     })
 
-    it('do-restore should emit error on failure', async () => {
-      (mockBackupService.restoreFromBackup as any).mockRejectedValue(new Error('restore failed'))
+    expect(res.statusCode).toBe(400)
+  })
 
-      const result = await setupWizardGateway.doRestore(client)
+  it('POST /create-first-user (rejects when name is missing)', async () => {
+    configService.setupWizardComplete = false
 
-      expect(client.emit).toHaveBeenCalledWith('stdout', expect.stringContaining('restore failed'))
-      expect(result).toBeDefined()
+    const res = await app.inject({
+      method: 'POST',
+      path: '/setup-wizard/create-first-user',
+      payload: { username: 'admin', password: 'pw' },
     })
 
-    it('do-restore-hbfx should delegate to backupService.restoreHbfxBackup', async () => {
-      (mockBackupService.restoreHbfxBackup as any).mockResolvedValue({ status: 0 })
+    expect(res.statusCode).toBe(400)
+  })
 
-      const result = await setupWizardGateway.doRestoreHbfx(client)
+  it('GET /get-setup-wizard-token (no body)', async () => {
+    configService.setupWizardComplete = false
 
-      expect(mockBackupService.restoreHbfxBackup).toHaveBeenCalledWith(client)
-      expect(result).toEqual({ status: 0 })
+    const res = await app.inject({
+      method: 'GET',
+      path: '/setup-wizard/get-setup-wizard-token',
     })
 
-    it('do-restore-hbfx should emit error on failure', async () => {
-      (mockBackupService.restoreHbfxBackup as any).mockRejectedValue(new Error('hbfx restore failed'))
-
-      const result = await setupWizardGateway.doRestoreHbfx(client)
-
-      expect(client.emit).toHaveBeenCalledWith('stdout', expect.stringContaining('hbfx restore failed'))
-      expect(result).toBeDefined()
-    })
+    // Token endpoint is GET so it accepts no body. Confirms the wizard
+    // token can be issued even from an unauthenticated client during
+    // setup — pairs with the 403 case above for the post-complete state.
+    expect(res.statusCode).toBe(200)
   })
 
   afterAll(async () => {

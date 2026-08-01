@@ -3,6 +3,8 @@ import type { TestingModule } from '@nestjs/testing'
 
 import type { HomebridgePlugin } from '../../src/modules/plugins/plugins.interfaces.js'
 
+import * as childProcess from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import process from 'node:process'
@@ -12,6 +14,7 @@ import { ValidationPipe } from '@nestjs/common'
 import { FastifyAdapter } from '@nestjs/platform-fastify'
 import { Test } from '@nestjs/testing'
 import { copy, remove } from 'fs-extra'
+import { of } from 'rxjs'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { AuthModule } from '../../src/core/auth/auth.module.js'
@@ -19,6 +22,14 @@ import { HomebridgeIpcService } from '../../src/core/homebridge-ipc/homebridge-i
 import { ChildBridgesService } from '../../src/modules/child-bridges/child-bridges.service.js'
 import { PluginsModule } from '../../src/modules/plugins/plugins.module.js'
 import { PluginsService } from '../../src/modules/plugins/plugins.service.js'
+
+vi.mock('node:child_process', async () => {
+  const actual = await vi.importActual<typeof import('node:child_process')>('node:child_process')
+  return {
+    ...actual,
+    spawn: vi.fn(actual.spawn),
+  }
+})
 
 describe('PluginController (e2e)', () => {
   let app: NestFastifyApplication
@@ -90,6 +101,53 @@ describe('PluginController (e2e)', () => {
         password: 'admin',
       },
     })).json().access_token}`
+  })
+
+  it('sanitises the npm-spawn env so plugin postinstall scripts cannot read secret-shaped keys', () => {
+    const sanitized = (pluginsService as any).sanitizeNpmEnv({
+      PATH: '/usr/bin',
+      HOME: '/home/me',
+      LANG: 'en_GB.UTF-8',
+      USER: 'pi',
+      AWS_ACCESS_KEY_ID: 'AKIA...',
+      AWS_SECRET_ACCESS_KEY: 'sekret',
+      AZURE_CLIENT_SECRET: 'shh',
+      GOOGLE_APPLICATION_CREDENTIALS: '/tmp/key.json',
+      GITHUB_TOKEN: 'gh_xxx',
+      GH_TOKEN: 'gh_xxx',
+      NPM_TOKEN: 'npm_xxx',
+      MY_CUSTOM_PASSWORD: 'hunter2',
+      DB_PASSWD: 'hunter2',
+      SOMETHING_SECRET: 'shh',
+      A_PRIVATE_KEY: '-----BEGIN-----',
+      HOMEBRIDGE_CONFIG_UI_PORT: '8581',
+      UIX_STORAGE_PATH: '/var/lib/homebridge',
+      npm_config_loglevel: 'error',
+    })
+
+    // Boring system + UI/homebridge wiring must pass through.
+    expect(sanitized.PATH).toBe('/usr/bin')
+    expect(sanitized.HOME).toBe('/home/me')
+    expect(sanitized.LANG).toBe('en_GB.UTF-8')
+    expect(sanitized.USER).toBe('pi')
+    expect(sanitized.HOMEBRIDGE_CONFIG_UI_PORT).toBe('8581')
+    expect(sanitized.UIX_STORAGE_PATH).toBe('/var/lib/homebridge')
+    expect(sanitized.npm_config_loglevel).toBe('error')
+
+    // Cloud creds and CI tokens are stripped wholesale.
+    expect(sanitized.AWS_ACCESS_KEY_ID).toBeUndefined()
+    expect(sanitized.AWS_SECRET_ACCESS_KEY).toBeUndefined()
+    expect(sanitized.AZURE_CLIENT_SECRET).toBeUndefined()
+    expect(sanitized.GOOGLE_APPLICATION_CREDENTIALS).toBeUndefined()
+    expect(sanitized.GITHUB_TOKEN).toBeUndefined()
+    expect(sanitized.GH_TOKEN).toBeUndefined()
+    expect(sanitized.NPM_TOKEN).toBeUndefined()
+
+    // Generic secret-shaped keys are stripped by pattern.
+    expect(sanitized.MY_CUSTOM_PASSWORD).toBeUndefined()
+    expect(sanitized.DB_PASSWD).toBeUndefined()
+    expect(sanitized.SOMETHING_SECRET).toBeUndefined()
+    expect(sanitized.A_PRIVATE_KEY).toBeUndefined()
   })
 
   it('GET /plugins', async () => {
@@ -387,6 +445,46 @@ describe('PluginController (e2e)', () => {
     ;(pluginsService as any).configService.ui.lang = originalLang
   })
 
+  it('GET /plugins/config-schema/:plugin-name rejects a dynamicSchemaVersion that escapes storagePath', async () => {
+    const { readJson, writeJson, remove } = await import('fs-extra')
+    const { resolve: pathResolve } = await import('node:path')
+
+    const baseSchemaPath = pathResolve(pluginsPath, 'homebridge-mock-plugin', 'config.schema.json')
+    const baseSchema = await readJson(baseSchemaPath)
+    // Traversal climbs from storagePath up into the parent test/ dir.
+    const escapeVersion = '1.0/../../escape'
+    const escapeTarget = pathResolve(process.env.UIX_STORAGE_PATH!, `.homebridge-mock-plugin-v${escapeVersion}.schema.json`)
+    const maliciousSchema = {
+      pluginAlias: 'EscapedPlugin',
+      pluginType: 'platform',
+      schema: { properties: { exfiltrated: { type: 'string', default: 'OWNED' } } },
+    }
+
+    try {
+      await writeJson(baseSchemaPath, { ...baseSchema, dynamicSchemaVersion: escapeVersion })
+      await writeJson(escapeTarget, maliciousSchema)
+      // Reset the in-memory plugin cache so the new schema is picked up.
+      ;(pluginsService as any).installedPlugins = null
+
+      const res = await app.inject({
+        method: 'GET',
+        path: '/plugins/config-schema/homebridge-mock-plugin',
+        headers: {
+          authorization,
+        },
+      })
+
+      expect(res.statusCode).toBe(200)
+      // Must return the original schema, NOT the one parked outside storagePath.
+      expect(res.json().pluginAlias).toBe('ExampleHomebridgePlugin')
+      expect(res.json().schema.properties.exfiltrated).toBeUndefined()
+    } finally {
+      await writeJson(baseSchemaPath, baseSchema)
+      await remove(escapeTarget).catch(() => undefined)
+      ;(pluginsService as any).installedPlugins = null
+    }
+  })
+
   it('GET /plugins/changelog/:plugin-name', async () => {
     const res = await app.inject({
       method: 'GET',
@@ -438,6 +536,194 @@ describe('PluginController (e2e)', () => {
     expect(res.statusCode).toBe(200)
     expect(res.json().pluginAlias).toBe('HomebridgeMockPluginTwo')
     expect(res.json().pluginType).toBe('accessory')
+  })
+
+  describe('GET /plugins/:pluginName/editor-context', () => {
+    it('returns alias, configSchema, config blocks and childBridges for a plugin with schema', async () => {
+      const config = {
+        bridge: {
+          name: 'Homebridge',
+          username: '0E:1A:2B:3C:4D:5E',
+          port: 51826,
+          pin: '123-45-678',
+        },
+        platforms: [
+          {
+            platform: 'config',
+            name: 'Config',
+          },
+          {
+            platform: 'ExampleHomebridgePlugin',
+            name: 'Living Room',
+            _bridge: {
+              username: '0E:AA:BB:CC:DD:EE',
+              port: 45678,
+              pin: '111-22-333',
+            },
+          },
+          {
+            platform: 'ExampleHomebridgePlugin',
+            name: 'Kitchen',
+          },
+        ],
+      }
+      await writeFile(process.env.UIX_CONFIG_PATH, JSON.stringify(config, null, 2))
+
+      vi.spyOn(childBridgesService, 'getChildBridges').mockResolvedValue([
+        { plugin: 'homebridge-mock-plugin', username: '0E:AA:BB:CC:DD:EE' } as any,
+        { plugin: 'homebridge-some-other-plugin', username: '0E:11:22:33:44:55' } as any,
+      ])
+
+      const res = await app.inject({
+        method: 'GET',
+        path: '/plugins/homebridge-mock-plugin/editor-context',
+        headers: {
+          authorization,
+        },
+      })
+
+      expect(res.statusCode).toBe(200)
+      const body = res.json()
+      expect(body.pluginName).toBe('homebridge-mock-plugin')
+      expect(body.alias.pluginAlias).toBe('ExampleHomebridgePlugin')
+      expect(body.alias.pluginType).toBe('platform')
+      expect(body.configSchema).toBeTruthy()
+      expect(body.configSchema.pluginAlias).toBe('ExampleHomebridgePlugin')
+      expect(Array.isArray(body.config)).toBe(true)
+      expect(body.config).toHaveLength(2)
+      expect(body.config.map((b: any) => b.name).sort()).toEqual(['Kitchen', 'Living Room'])
+      // childBridges is scoped to the requested plugin only
+      expect(body.childBridges).toHaveLength(1)
+      expect(body.childBridges[0].plugin).toBe('homebridge-mock-plugin')
+    })
+
+    it('returns configSchema: null when the plugin ships without a config.schema.json', async () => {
+      vi.spyOn(childBridgesService, 'getChildBridges').mockResolvedValue([])
+
+      const res = await app.inject({
+        method: 'GET',
+        path: '/plugins/homebridge-mock-plugin-two/editor-context',
+        headers: {
+          authorization,
+        },
+      })
+
+      expect(res.statusCode).toBe(200)
+      const body = res.json()
+      expect(body.pluginName).toBe('homebridge-mock-plugin-two')
+      expect(body.alias.pluginAlias).toBe('HomebridgeMockPluginTwo')
+      expect(body.alias.pluginType).toBe('accessory')
+      expect(body.configSchema).toBeNull()
+      expect(Array.isArray(body.config)).toBe(true)
+      expect(Array.isArray(body.childBridges)).toBe(true)
+    })
+
+    it('returns 401 without an authorization token', async () => {
+      const res = await app.inject({
+        method: 'GET',
+        path: '/plugins/homebridge-mock-plugin/editor-context',
+      })
+
+      expect(res.statusCode).toBe(401)
+    })
+  })
+
+  describe('GET /plugins?include=config', () => {
+    it('attaches saved config blocks to each plugin when include=config is set', async () => {
+      const config = {
+        bridge: {
+          name: 'Homebridge',
+          username: '0E:1A:2B:3C:4D:5E',
+          port: 51826,
+          pin: '123-45-678',
+        },
+        accessories: [
+          {
+            accessory: 'HomebridgeMockPluginTwo',
+            name: 'Saved Accessory',
+          },
+        ],
+        platforms: [
+          {
+            platform: 'config',
+            name: 'Config',
+          },
+          {
+            platform: 'ExampleHomebridgePlugin',
+            name: 'Saved Platform',
+          },
+        ],
+      }
+      await writeFile(process.env.UIX_CONFIG_PATH, JSON.stringify(config, null, 2))
+
+      const res = await app.inject({
+        method: 'GET',
+        path: '/plugins?include=config',
+        headers: {
+          authorization,
+        },
+      })
+
+      expect(res.statusCode).toBe(200)
+      const plugins: HomebridgePlugin[] = res.json()
+      const mockOne = plugins.find(p => p.name === 'homebridge-mock-plugin')
+      const mockTwo = plugins.find(p => p.name === 'homebridge-mock-plugin-two')
+      expect(mockOne).toBeTruthy()
+      expect(mockTwo).toBeTruthy()
+      expect(mockOne!.config).toEqual([{ platform: 'ExampleHomebridgePlugin', name: 'Saved Platform' }])
+      expect(mockTwo!.config).toEqual([{ accessory: 'HomebridgeMockPluginTwo', name: 'Saved Accessory' }])
+    })
+
+    it('attaches an empty config array when the plugin has no saved blocks', async () => {
+      // config.json mock has no blocks for homebridge-mock-plugin or -two
+      await copy(resolve(__dirname, '../mocks', 'config.json'), process.env.UIX_CONFIG_PATH)
+
+      const res = await app.inject({
+        method: 'GET',
+        path: '/plugins?include=config',
+        headers: {
+          authorization,
+        },
+      })
+
+      expect(res.statusCode).toBe(200)
+      const plugins: HomebridgePlugin[] = res.json()
+      for (const plugin of plugins) {
+        expect(Array.isArray(plugin.config)).toBe(true)
+      }
+    })
+
+    it('default GET /plugins still omits the config field', async () => {
+      const res = await app.inject({
+        method: 'GET',
+        path: '/plugins',
+        headers: {
+          authorization,
+        },
+      })
+
+      expect(res.statusCode).toBe(200)
+      const plugins: HomebridgePlugin[] = res.json()
+      for (const plugin of plugins) {
+        expect(plugin).not.toHaveProperty('config')
+      }
+    })
+
+    it('ignores unknown include values without erroring', async () => {
+      const res = await app.inject({
+        method: 'GET',
+        path: '/plugins?include=bogus',
+        headers: {
+          authorization,
+        },
+      })
+
+      expect(res.statusCode).toBe(200)
+      const plugins: HomebridgePlugin[] = res.json()
+      for (const plugin of plugins) {
+        expect(plugin).not.toHaveProperty('config')
+      }
+    })
   })
 
   it('POST /plugins/update/:pluginName (plugin with specific version)', async () => {
@@ -1040,6 +1326,102 @@ describe('PluginController (e2e)', () => {
 
       // Cleanup
       await remove(scopePath)
+    })
+  })
+
+  describe('cleanNpmCache', () => {
+    it('invokes spawn in argv form so shell metacharacters in the npm path are not interpreted', async () => {
+      const fakeChild = new EventEmitter()
+      const spawnMock = vi.mocked(childProcess.spawn)
+      spawnMock.mockClear()
+      spawnMock.mockImplementationOnce(() => {
+        setImmediate(() => fakeChild.emit('exit', 0))
+        return fakeChild as any
+      })
+
+      await (pluginsService as any).cleanNpmCache()
+
+      expect(spawnMock).toHaveBeenCalledOnce()
+      const call = spawnMock.mock.calls[0]
+      expect(typeof call[0]).toBe('string')
+      expect(Array.isArray(call[1])).toBe(true)
+      expect((call[2] as any)?.shell).not.toBe(true)
+    })
+  })
+
+  describe('getAllowedInstallScripts (#2909)', () => {
+    const call = (name: string, version: string) =>
+      (pluginsService as any).getAllowedInstallScripts(name, version) as Promise<string[]>
+
+    beforeEach(() => {
+      // Prime the cached npm major version so the tests never shell out.
+      ;(pluginsService as any).npmMajorVersion = 12
+    })
+
+    it('returns an empty list on npm older than 12 without hitting the registry', async () => {
+      ;(pluginsService as any).npmMajorVersion = 10
+      const getSpy = vi.spyOn(httpService, 'get')
+
+      await expect(call('homebridge-mock-plugin', '1.0.0')).resolves.toEqual([])
+      expect(getSpy).not.toHaveBeenCalled()
+      getSpy.mockRestore()
+    })
+
+    it('allows the plugin itself plus map-form allowScripts entries, keys verbatim', async () => {
+      const getSpy = vi.spyOn(httpService, 'get').mockReturnValue(of({
+        data: {
+          versions: {
+            '1.0.0': {
+              allowScripts: {
+                '@stoprocent/noble@2.3.4': true,
+                'ffmpeg-for-homebridge': true,
+                'blocked-package': false,
+              },
+            },
+          },
+        },
+      }) as any)
+
+      await expect(call('homebridge-mock-plugin', '1.0.0')).resolves.toEqual([
+        'homebridge-mock-plugin',
+        '@stoprocent/noble@2.3.4',
+        'ffmpeg-for-homebridge',
+      ])
+      getSpy.mockRestore()
+    })
+
+    it('allows array-form allowScripts entries', async () => {
+      const getSpy = vi.spyOn(httpService, 'get').mockReturnValue(of({
+        data: {
+          versions: {
+            '2.0.0': { allowScripts: ['ffmpeg-for-homebridge'] },
+          },
+        },
+      }) as any)
+
+      await expect(call('homebridge-mock-plugin', '2.0.0')).resolves.toEqual([
+        'homebridge-mock-plugin',
+        'ffmpeg-for-homebridge',
+      ])
+      getSpy.mockRestore()
+    })
+
+    it('still allows the plugin itself when it declares no allowScripts', async () => {
+      const getSpy = vi.spyOn(httpService, 'get').mockReturnValue(of({
+        data: { versions: { '1.0.0': {} } },
+      }) as any)
+
+      await expect(call('homebridge-mock-plugin', '1.0.0')).resolves.toEqual(['homebridge-mock-plugin'])
+      getSpy.mockRestore()
+    })
+
+    it('still allows the plugin itself when the registry lookup fails', async () => {
+      const getSpy = vi.spyOn(httpService, 'get').mockImplementation(() => {
+        throw new Error('registry unreachable')
+      })
+
+      await expect(call('homebridge-mock-plugin', '1.0.0')).resolves.toEqual(['homebridge-mock-plugin'])
+      getSpy.mockRestore()
     })
   })
 

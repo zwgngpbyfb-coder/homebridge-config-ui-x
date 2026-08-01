@@ -15,6 +15,7 @@ import { copy, ensureDir, pathExists, readFile, readJson, remove, writeJson } fr
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { AuthModule } from '../../src/core/auth/auth.module.js'
+import { AuthService } from '../../src/core/auth/auth.service.js'
 import { ConfigService } from '../../src/core/config/config.service.js'
 import { ChildBridgesService } from '../../src/modules/child-bridges/child-bridges.service.js'
 import { ServerModule } from '../../src/modules/server/server.module.js'
@@ -230,6 +231,23 @@ describe('ServerController (e2e)', () => {
     expect(cachedAccessories).toHaveLength(1)
   })
 
+  it('DELETE /server/cached-accessories/:uuid (rejects unsafe cacheFile)', async () => {
+    const cachedAccessories = await readJson(resolve(accessoriesPath, 'cachedAccessories'))
+    const uuid = cachedAccessories[0].UUID
+
+    for (const cacheFile of ['../../auth.json', 'auth.json', 'cachedAccessories.NOTHEX', 'random-file']) {
+      const res = await app.inject({
+        method: 'DELETE',
+        path: `/server/cached-accessories/${uuid}?cacheFile=${encodeURIComponent(cacheFile)}`,
+        headers: { authorization },
+      })
+      expect(res.statusCode).toBe(400)
+    }
+
+    const after = await readJson(resolve(accessoriesPath, 'cachedAccessories'))
+    expect(after).toHaveLength(1)
+  })
+
   it('GET /server/pairings', async () => {
     const res = await app.inject({
       method: 'GET',
@@ -256,6 +274,142 @@ describe('ServerController (e2e)', () => {
     expect(res.json()._setupCode).toBeDefined()
     expect(res.json()._isPaired).toBe(false)
     expect(res.json()._username).toBe('67:E4:1F:0E:A0:5D')
+  })
+
+  it('tags HAP externals with plugin attribution when externalAccessories.json is present', async () => {
+    // Simulate what the homebridge runtime writes when a plugin calls publishExternalAccessories:
+    // a HAP AccessoryInfo file in persist/ plus an externalAccessories index in accessories/.
+    const externalDeviceId = 'ABCDEF012345'
+    const externalUsername = 'AB:CD:EF:01:23:45'
+    const externalPort = 51234
+
+    await writeJson(resolve(persistPath, `AccessoryInfo.${externalDeviceId}.json`), {
+      displayName: 'Living Room Camera',
+      category: 17, // CAMERA
+      pincode: '874-99-441',
+      signSk: 'a'.repeat(128),
+      signPk: 'a'.repeat(64),
+      pairedClients: {},
+      pairedClientsPermission: {},
+      configVersion: 1,
+      configHash: 'abcd',
+      setupID: 'ABCD',
+    })
+
+    await writeJson(resolve(accessoriesPath, 'externalAccessories'), [
+      {
+        username: externalUsername,
+        plugin: 'homebridge-camera-ffmpeg',
+        displayName: 'Living Room Camera',
+        category: 17,
+        port: externalPort,
+      },
+    ])
+
+    const res = await app.inject({
+      method: 'GET',
+      path: '/server/pairings',
+      headers: {
+        authorization,
+      },
+    })
+
+    expect(res.statusCode).toBe(200)
+    const external = res.json().find((d: any) => d._id === externalDeviceId)
+    expect(external).toBeDefined()
+    expect(external._plugin).toBe('homebridge-camera-ffmpeg')
+    expect(external._isExternal).toBe(true)
+    expect(external._port).toBe(externalPort)
+    expect(external._couldBeStale).toBe(false)
+    expect(external._setupCode).toBeDefined()
+  })
+
+  it('exposes Matter commissioning QR data on Matter externals', async () => {
+    const matterPath = resolve(process.env.UIX_STORAGE_PATH, 'matter')
+    await copy(resolve(__dirname, '../mocks', 'matter'), matterPath)
+
+    const res = await app.inject({
+      method: 'GET',
+      path: '/server/pairings',
+      headers: {
+        authorization,
+      },
+    })
+
+    expect(res.statusCode).toBe(200)
+    const matterExternal = res.json().find((d: any) => d._matterOnly === true)
+    expect(matterExternal).toBeDefined()
+    expect(matterExternal._isExternal).toBe(true)
+    expect(matterExternal._setupCode).toBe('MT:Y.K90-C80B00000000')
+    expect(matterExternal.pincode).toBe('8765-432-1098')
+    expect(matterExternal._isPaired).toBe(true)
+    expect(matterExternal._plugin).toBe('homebridge-external-plugin')
+
+    await remove(matterPath)
+  })
+
+  describe('GET /server/accessory-overview', () => {
+    it('bundles cached HAP accessories, matter accessories and pairings into one payload', async () => {
+      // Copy mock Matter storage so matterAccessories is non-empty
+      const matterPath = resolve(process.env.UIX_STORAGE_PATH, 'matter')
+      await copy(resolve(__dirname, '../mocks', 'matter'), matterPath)
+
+      const res = await app.inject({
+        method: 'GET',
+        path: '/server/accessory-overview',
+        headers: {
+          authorization,
+        },
+      })
+
+      expect(res.statusCode).toBe(200)
+      const body = res.json()
+      expect(body).toHaveProperty('hapAccessories')
+      expect(body).toHaveProperty('matterAccessories')
+      expect(body).toHaveProperty('pairings')
+      expect(Array.isArray(body.hapAccessories)).toBe(true)
+      expect(Array.isArray(body.matterAccessories)).toBe(true)
+      expect(Array.isArray(body.pairings)).toBe(true)
+      expect(body.hapAccessories).toHaveLength(1)
+      expect(body.matterAccessories.length).toBeGreaterThan(0)
+      // Pairings include the HAP bridge plus any Matter-external published accessories
+      expect(body.pairings.length).toBeGreaterThanOrEqual(1)
+      // Matter accessory shape is preserved
+      expect(body.matterAccessories[0]).toHaveProperty('uuid')
+      expect(body.matterAccessories[0]).toHaveProperty('$protocol', 'matter')
+
+      // Cleanup
+      await remove(matterPath)
+    })
+
+    it('returns an empty matter array when the matter store is missing', async () => {
+      // No matter mock copied — accessories + persist are restored by beforeEach
+      const matterPath = resolve(process.env.UIX_STORAGE_PATH, 'matter')
+      await remove(matterPath)
+
+      const res = await app.inject({
+        method: 'GET',
+        path: '/server/accessory-overview',
+        headers: {
+          authorization,
+        },
+      })
+
+      expect(res.statusCode).toBe(200)
+      const body = res.json()
+      expect(body.hapAccessories).toHaveLength(1)
+      expect(body.matterAccessories).toEqual([])
+      expect(body.pairings).toHaveLength(1)
+    })
+
+    it('returns 401 without an authorization token', async () => {
+      const res = await app.inject({
+        method: 'GET',
+        path: '/server/accessory-overview',
+      })
+
+      expect(res.statusCode).toBe(401)
+    })
   })
 
   it('DELETE /server/pairings/:deviceId', async () => {
@@ -661,7 +815,8 @@ describe('ServerController (e2e)', () => {
   })
 
   it('DELETE /server/matter-accessories/:deviceId/:uuid (should return 404 if accessories file not found)', async () => {
-    const deviceId = 'NONEXISTENT'
+    // Valid 12-hex device ID that simply doesn't exist on disk.
+    const deviceId = 'ABCDEF012345'
     const uuid = 'some-uuid'
 
     const res = await app.inject({
@@ -673,6 +828,33 @@ describe('ServerController (e2e)', () => {
     })
 
     expect(res.statusCode).toBe(404)
+  })
+
+  it('DELETE /server/matter-accessories/:deviceId/:uuid (should return 400 for a malformed device ID)', async () => {
+    // A non-hex device ID must be rejected before any fs path is built, so a
+    // request-supplied value can't traverse out of the matter storage dir.
+    const res = await app.inject({
+      method: 'DELETE',
+      path: `/server/matter-accessories/${encodeURIComponent('../../etc')}/some-uuid`,
+      headers: {
+        authorization,
+      },
+    })
+
+    expect(res.statusCode).toBe(400)
+  })
+
+  it('DELETE /server/matter-accessories (should return 400 for a malformed device ID)', async () => {
+    const res = await app.inject({
+      method: 'DELETE',
+      path: '/server/matter-accessories',
+      headers: {
+        authorization,
+      },
+      payload: [{ deviceId: '../../etc', uuid: 'some-uuid' }],
+    })
+
+    expect(res.statusCode).toBe(400)
   })
 
   it('DELETE /server/matter-accessories/:deviceId/:uuid (should return 404 if uuid not found)', async () => {
@@ -945,25 +1127,21 @@ describe('ServerController (e2e)', () => {
     expect(remaining).toHaveLength(0)
   })
 
-  it('DELETE /server/cached-accessories (bulk - path traversal blocked)', async () => {
-    // Ensure the auth file exists before the test
+  it('DELETE /server/cached-accessories (bulk - rejects unsafe cacheFile)', async () => {
     const authFilePath = resolve(process.env.UIX_STORAGE_PATH, 'auth.json')
     const authBefore = await readJson(authFilePath)
     expect(authBefore).toBeDefined()
 
-    const res = await app.inject({
-      method: 'DELETE',
-      path: '/server/cached-accessories',
-      headers: {
-        authorization,
-      },
-      payload: [{ uuid: 'some-uuid', cacheFile: '../../auth.json' }],
-    })
+    for (const cacheFile of ['../../auth.json', 'auth.json', 'cachedAccessories.NOTHEX']) {
+      const res = await app.inject({
+        method: 'DELETE',
+        path: '/server/cached-accessories',
+        headers: { authorization },
+        payload: [{ uuid: 'some-uuid', cacheFile }],
+      })
+      expect(res.statusCode).toBe(400)
+    }
 
-    // Should fail because basename('../../auth.json') = 'auth.json' won't exist in accessories dir
-    expect(res.statusCode).not.toBe(204)
-
-    // Auth file should be untouched
     const authAfter = await readJson(authFilePath)
     expect(authAfter).toEqual(authBefore)
   })
@@ -1287,6 +1465,36 @@ describe('ServerController (e2e)', () => {
     expect(res.statusCode).toBe(201)
     expect(res.json().valid).toBe(true)
     expect(res.json().type).toBe('selfsigned')
+  })
+
+  it('PUT /server/restart (rejects non-admin users)', async () => {
+    // The restart command is admin-edited; non-admins can authenticate but
+    // must not be able to trigger whatever shell command an admin saved.
+    const authService = app.get(AuthService)
+    await authService.addUser({
+      name: 'NonAdmin Tester',
+      username: 'restart-nonadmin',
+      password: 'restart-nonadmin',
+      admin: false,
+    } as any)
+
+    const nonAdminAuth = `bearer ${(await app.inject({
+      method: 'POST',
+      path: '/auth/login',
+      payload: { username: 'restart-nonadmin', password: 'restart-nonadmin' },
+    })).json().access_token}`
+
+    const mockRestartServer = vi.fn()
+    serverService.restartServer = mockRestartServer as any
+
+    const res = await app.inject({
+      method: 'PUT',
+      path: '/server/restart',
+      headers: { authorization: nonAdminAuth },
+    })
+
+    expect(res.statusCode).toBe(403)
+    expect(mockRestartServer).not.toHaveBeenCalled()
   })
 
   afterAll(async () => {

@@ -163,6 +163,35 @@ describe('HomebridgeIpcService (e2e)', () => {
 
       expect(() => ipcService.restartHomebridge()).not.toThrow()
     })
+
+    it('should de-duplicate rapid successive calls', () => {
+      const mockProcess = new EventEmitter() as any
+      mockProcess.connected = true
+      mockProcess.send = vi.fn()
+      mockProcess.kill = vi.fn()
+      mockProcess.pid = 12345
+
+      ipcService.setHomebridgeProcess(mockProcess)
+      // Earlier tests may have left a pending timer set; reset so we
+      // exercise the in-flight guard from a known starting state.
+      ;(ipcService as any).pendingShutdownTimer = null
+
+      const closeListenersBefore = mockProcess.listenerCount('close')
+
+      ipcService.restartHomebridge()
+      ipcService.restartHomebridge()
+      ipcService.restartHomebridge()
+
+      // Three rapid clicks add exactly one SIGTERM call and one
+      // `once('close')` listener — the second and third hit the guard.
+      expect(mockProcess.kill).toHaveBeenCalledTimes(1)
+      expect(mockProcess.kill).toHaveBeenCalledWith('SIGTERM')
+      expect(mockProcess.listenerCount('close')).toBe(closeListenersBefore + 1)
+
+      // Trip the close handler so the SIGKILL fallback timer clears and
+      // the next test starts with `pendingShutdownTimer` null.
+      mockProcess.emit('close')
+    })
   })
 
   describe('restartAndWaitForClose', () => {
@@ -253,6 +282,63 @@ describe('HomebridgeIpcService (e2e)', () => {
         .rejects
         .toThrow('The Homebridge service did not respond')
     }, 10000)
+
+    it('restartHomebridge logs when SIGTERM delivery is refused', async () => {
+      const mockProcess = new EventEmitter() as any
+      mockProcess.connected = true
+      mockProcess.send = vi.fn()
+      mockProcess.kill = vi.fn().mockReturnValue(false)
+      mockProcess.pid = 12345
+      ipcService.setHomebridgeProcess(mockProcess)
+
+      const errorSpy = vi.spyOn((ipcService as any).logger, 'error')
+
+      try {
+        ipcService.restartHomebridge()
+        expect(mockProcess.kill).toHaveBeenCalledWith('SIGTERM')
+        expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('SIGTERM'))
+      } finally {
+        errorSpy.mockRestore()
+        mockProcess.emit('close')
+      }
+    })
+
+    it('killHomebridge surfaces a failed kill() delivery as killFailed', async () => {
+      const mockProcess = new EventEmitter() as any
+      mockProcess.connected = true
+      mockProcess.send = vi.fn()
+      mockProcess.kill = vi.fn().mockReturnValue(false)
+      mockProcess.pid = 12345
+      ipcService.setHomebridgeProcess(mockProcess)
+
+      const statusListener = vi.fn()
+      ipcService.on('serverStatusUpdate', statusListener)
+
+      try {
+        const delivered = await ipcService.killHomebridge()
+        // The caller (postBackupRestoreRestart) hinges on this bool to
+        // decide whether to self-kill the UI; a false return must
+        // propagate.
+        expect(delivered).toBe(false)
+        expect(statusListener).toHaveBeenCalledWith({ status: 'killFailed' })
+      } finally {
+        ipcService.off('serverStatusUpdate', statusListener)
+      }
+    })
+
+    it('cleans up the once-listener and timer when sendMessage throws', async () => {
+      const spy = vi.spyOn(ipcService, 'sendMessage').mockImplementation(() => {
+        throw new Error('IPC down')
+      })
+      try {
+        await expect(ipcService.requestResponse('foo', 'foo-response')).rejects.toThrow('IPC down')
+        // Without cleanup the once-listener would linger for 3 s and a
+        // later caller emitting `foo-response` would have it swallowed.
+        expect(ipcService.listenerCount('foo-response')).toBe(0)
+      } finally {
+        spy.mockRestore()
+      }
+    })
   })
 
   afterAll(async () => {

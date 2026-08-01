@@ -90,6 +90,8 @@ export class AccessoryInfoComponent implements OnInit, OnDestroy {
       'WindowCovering',
     ],
     [
+      'Switch',
+      'Outlet',
       'Doorbell',
       'Speaker',
       'SmartSpeaker',
@@ -201,6 +203,19 @@ export class AccessoryInfoComponent implements OnInit, OnDestroy {
         ...new Set(this.hapCustomTypeList.filter(types => types.includes(this.localService.type)).flat()),
       ]
 
+      // Speaker and SmartSpeaker render with the same tile, so only offer the variant
+      // that matches the real accessory type - never list both in the dropdown
+      if (this.localService.type === 'SmartSpeaker') {
+        this.customTypeList = this.customTypeList.filter(type => type !== 'Speaker')
+      } else {
+        this.customTypeList = this.customTypeList.filter(type => type !== 'SmartSpeaker')
+
+        // Migrate a stale SmartSpeaker customType (set before this dedup) to Speaker
+        if (this.localService.customType === 'SmartSpeaker') {
+          this.localService.customType = 'Speaker'
+        }
+      }
+
       // HAP accessory
       this.accessoryInformation = Object.entries(this.localService.accessoryInformation).map(([key, value]) => ({
         key,
@@ -240,6 +255,8 @@ export class AccessoryInfoComponent implements OnInit, OnDestroy {
       provide: REMOVE_INDIVIDUAL_ACCESSORIES_MODAL_DATA,
       useValue: {
         selectedBridge: this.localService.instance.username.replaceAll(':', ''),
+        highlightUuid: this.matchedCachedAccessory?.UUID,
+        highlightCacheFile: this.matchedCachedAccessory?.$cacheFile,
       },
     }], this.injector)
 

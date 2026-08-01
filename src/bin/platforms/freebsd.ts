@@ -7,6 +7,7 @@ import process from 'node:process'
 
 import { outputFile } from 'fs-extra/esm'
 
+import { RE_OS_USERNAME } from '../../core/regex.constants.js'
 import { BasePlatform } from '../base-platform.js'
 
 export class FreeBSDInstaller extends BasePlatform {
@@ -37,7 +38,7 @@ export class FreeBSDInstaller extends BasePlatform {
       await this.hbService.printPostInstallInstructions()
     } catch (e) {
       console.error(e.toString())
-      this.hbService.logger('ERROR: Failed Operation', 'fail')
+      this.hbService.logger.error('ERROR: Failed Operation')
     }
   }
 
@@ -53,14 +54,14 @@ export class FreeBSDInstaller extends BasePlatform {
 
     try {
       if (existsSync(this.rcServicePath)) {
-        this.hbService.logger(`Removed ${this.rcServiceName} Service`, 'succeed')
+        this.hbService.logger.success(`Removed ${this.rcServiceName} Service`)
         unlinkSync(this.rcServicePath)
       } else {
-        this.hbService.logger(`Could not find installed ${this.rcServiceName} Service.`, 'fail')
+        this.hbService.logger.error(`Could not find installed ${this.rcServiceName} Service.`)
       }
     } catch (e) {
       console.error(e.toString())
-      this.hbService.logger('ERROR: Failed Operation', 'fail')
+      this.hbService.logger.error('ERROR: Failed Operation')
     }
   }
 
@@ -70,11 +71,11 @@ export class FreeBSDInstaller extends BasePlatform {
   public async start() {
     this.checkForRoot()
     try {
-      this.hbService.logger(`Starting ${this.rcServiceName} Service...`)
+      this.hbService.logger.log(`Starting ${this.rcServiceName} Service...`)
       execSync(`service ${this.rcServiceName} start`, { stdio: 'inherit' })
-      this.hbService.logger(`${this.rcServiceName} Started`, 'succeed')
+      this.hbService.logger.success(`${this.rcServiceName} Started`)
     } catch (e) {
-      this.hbService.logger(`Failed to start ${this.rcServiceName}`, 'fail')
+      this.hbService.logger.error(`Failed to start ${this.rcServiceName}`)
     }
   }
 
@@ -84,11 +85,11 @@ export class FreeBSDInstaller extends BasePlatform {
   public async stop() {
     this.checkForRoot()
     try {
-      this.hbService.logger(`Stopping ${this.rcServiceName} Service...`)
+      this.hbService.logger.log(`Stopping ${this.rcServiceName} Service...`)
       execSync(`service ${this.rcServiceName} stop`, { stdio: 'inherit' })
-      this.hbService.logger(`${this.rcServiceName} Stopped`, 'succeed')
+      this.hbService.logger.success(`${this.rcServiceName} Stopped`)
     } catch (e) {
-      this.hbService.logger(`Failed to stop ${this.rcServiceName}`, 'fail')
+      this.hbService.logger.error(`Failed to stop ${this.rcServiceName}`)
     }
   }
 
@@ -98,11 +99,11 @@ export class FreeBSDInstaller extends BasePlatform {
   public async restart() {
     this.checkForRoot()
     try {
-      this.hbService.logger(`Restarting ${this.rcServiceName} Service...`)
+      this.hbService.logger.log(`Restarting ${this.rcServiceName} Service...`)
       execSync(`service ${this.rcServiceName} restart`, { stdio: 'inherit' })
-      this.hbService.logger(`${this.rcServiceName} Restarted`, 'succeed')
+      this.hbService.logger.success(`${this.rcServiceName} Restarted`)
     } catch (e) {
-      this.hbService.logger(`Failed to restart ${this.rcServiceName}`, 'fail')
+      this.hbService.logger.error(`Failed to restart ${this.rcServiceName}`)
     }
   }
 
@@ -121,7 +122,7 @@ export class FreeBSDInstaller extends BasePlatform {
       }).toString('utf8')
       const targetNodeVersion = execSync('node -v').toString('utf8').trim()
 
-      execSync('npm rebuild --unsafe-perm', {
+      execSync('npm rebuild', {
         cwd: process.env.UIX_BASE_PATH,
         stdio: 'inherit',
       })
@@ -129,19 +130,19 @@ export class FreeBSDInstaller extends BasePlatform {
       if (all === true) {
         // Rebuild all modules
         try {
-          execSync('npm rebuild --unsafe-perm', {
+          execSync('npm rebuild', {
             cwd: npmGlobalPath,
             stdio: 'inherit',
           })
         } catch (e) {
-          this.hbService.logger('Could not rebuild all modules - check Homebridge logs.', 'warn')
+          this.hbService.logger.warn('Could not rebuild all modules - check Homebridge logs.')
         }
       }
 
-      this.hbService.logger(`Rebuilt modules in ${process.env.UIX_BASE_PATH} for Node.js ${targetNodeVersion}.`, 'succeed')
+      this.hbService.logger.success(`Rebuilt modules in ${process.env.UIX_BASE_PATH} for Node.js ${targetNodeVersion}.`)
     } catch (e) {
       console.error(e.toString())
-      this.hbService.logger('ERROR: Failed Operation', 'fail')
+      this.hbService.logger.error('ERROR: Failed Operation')
     }
   }
 
@@ -182,7 +183,7 @@ export class FreeBSDInstaller extends BasePlatform {
     try {
       execSync(`sysrc ${this.rcServiceName}_enable="YES" 2> /dev/null`)
     } catch (e) {
-      this.hbService.logger(`WARNING: failed to run "sysrc ${this.rcServiceName}_enable=\"YES\"`, 'warn')
+      this.hbService.logger.warn(`WARNING: failed to run "sysrc ${this.rcServiceName}_enable=\"YES\"`)
     }
   }
 
@@ -193,7 +194,7 @@ export class FreeBSDInstaller extends BasePlatform {
     try {
       execSync(`sysrc ${this.rcServiceName}_enable="NO" 2> /dev/null`)
     } catch (e) {
-      this.hbService.logger(`WARNING: failed to run "sysrc ${this.rcServiceName}_enable=\"NO\"`, 'warn')
+      this.hbService.logger.warn(`WARNING: failed to run "sysrc ${this.rcServiceName}_enable=\"NO\"`)
     }
   }
 
@@ -202,13 +203,13 @@ export class FreeBSDInstaller extends BasePlatform {
    */
   private checkForRoot() {
     if (process.getuid() !== 0) {
-      this.hbService.logger('ERROR: This command must be executed using sudo on FreeBSD', 'fail')
-      this.hbService.logger(`EXAMPLE: sudo hb-service ${this.hbService.action}`, 'fail')
+      this.hbService.logger.error('ERROR: This command must be executed using sudo on FreeBSD')
+      this.hbService.logger.error(`EXAMPLE: sudo hb-service ${this.hbService.action}`)
       process.exit(1)
     }
     if (this.hbService.action === 'install' && !process.env.SUDO_USER && !this.hbService.asUser) {
-      this.hbService.logger('ERROR: Could not detect user. Pass in the user you want to run Homebridge as using the --user flag eg.', 'fail')
-      this.hbService.logger(`EXAMPLE: sudo hb-service ${this.hbService.action} --user your-user`, 'fail')
+      this.hbService.logger.error('ERROR: Could not detect user. Pass in the user you want to run Homebridge as using the --user flag eg.')
+      this.hbService.logger.error(`EXAMPLE: sudo hb-service ${this.hbService.action} --user your-user`)
       process.exit(1)
     }
   }
@@ -223,7 +224,7 @@ export class FreeBSDInstaller extends BasePlatform {
     } catch (e) {
       // If not create the user
       execSync(`pw useradd -q -n ${this.hbService.asUser} -s /usr/sbin/nologin 2> /dev/null`)
-      this.hbService.logger(`Created service user: ${this.hbService.asUser}`, 'info')
+      this.hbService.logger.log(`Created service user: ${this.hbService.asUser}`)
     }
   }
 
@@ -233,6 +234,15 @@ export class FreeBSDInstaller extends BasePlatform {
    */
   private setupSudo() {
     try {
+      // Refuse to interpolate an unvalidated username into the sudoers line —
+      // a crafted `--user` could otherwise inject `, /bin/sh` and grant NOPASSWD.
+      if (!RE_OS_USERNAME.test(this.hbService.asUser)) {
+        this.hbService.logger.warn(
+          `WARNING: Refusing to write /usr/local/etc/sudoers entry — invalid username "${this.hbService.asUser}".`,
+        )
+        return
+      }
+
       const npmPath = execSync('which npm').toString('utf8').trim()
       const sudoersEntry = `${this.hbService.asUser}    ALL=(ALL) NOPASSWD:SETENV: ${npmPath}, /usr/local/bin/npm`
 
@@ -245,7 +255,7 @@ export class FreeBSDInstaller extends BasePlatform {
       // Grant the user restricted sudo privileges to /sbin/shutdown
       execSync(`echo '${sudoersEntry}' | sudo EDITOR='tee -a' visudo`)
     } catch (e) {
-      this.hbService.logger('WARNING: Failed to setup /etc/sudoers, you may not be able to shutdown/restart your server from the Homebridge UI.', 'warn')
+      this.hbService.logger.warn('WARNING: Failed to setup /etc/sudoers, you may not be able to shutdown/restart your server from the Homebridge UI.')
     }
   }
 
@@ -253,7 +263,7 @@ export class FreeBSDInstaller extends BasePlatform {
    * Update Node.js
    */
   public async updateNodejs(job: { target: string, rebuild: boolean }) {
-    this.hbService.logger('Update Node.js using pkg manually.', 'fail')
+    this.hbService.logger.error('Update Node.js using pkg manually.')
     process.exit(1)
   }
 
@@ -285,22 +295,28 @@ export class FreeBSDInstaller extends BasePlatform {
       `: \${${this.rcServiceName}_priority:="debug"}`,
       `: \${${this.rcServiceName}_storage_path:="${this.hbService.storagePath}"}`,
       '',
-      'export HOME="$(eval echo ~${homebridge_user})"', // eslint-disable-line no-template-curly-in-string
+      // Body must reference ${<rcServiceName>_user} and
+      // ${<rcServiceName>_storage_path}, not the literal "homebridge_"
+      // prefix. Under a custom service name the vars are defined as
+      // e.g. homebridge2_user, so a hard-coded ${homebridge_user} would
+      // read empty — chown -R would then run without a user and
+      // command_args would run with -U "".
+      `export HOME="$(eval echo ~\${${this.rcServiceName}_user})"`,
       'export PATH=/usr/local/bin:${PATH}', // eslint-disable-line no-template-curly-in-string
       'export HOMEBRIDGE_CONFIG_UI_TERMINAL=1',
-      'export UIX_STORAGE_PATH="${homebridge_storage_path}"', // eslint-disable-line no-template-curly-in-string
+      `export UIX_STORAGE_PATH="\${${this.rcServiceName}_storage_path}"`,
       '',
       'pidfile="/var/run/${name}.pid"', // eslint-disable-line no-template-curly-in-string
       'command="/usr/sbin/daemon"',
       'procname="daemon"',
-      `command_args=" -c -f -R 3 -P \${pidfile} ${this.hbService.selfPath} run -U \${homebridge_storage_path}"`,
+      `command_args=" -c -f -R 3 -P \${pidfile} ${this.hbService.selfPath} run -U \${${this.rcServiceName}_storage_path}"`,
       'start_precmd="homebridge_precmd"',
       '',
       'homebridge_precmd()',
       '{',
       '   sleep 10',
-      '   chown -R ${homebridge_user}: ${homebridge_storage_path}', // eslint-disable-line no-template-curly-in-string
-      '   install -o ${homebridge_user} /dev/null ${pidfile}', // eslint-disable-line no-template-curly-in-string
+      `   chown -R \${${this.rcServiceName}_user}: \${${this.rcServiceName}_storage_path}`,
+      `   install -o \${${this.rcServiceName}_user} /dev/null \${pidfile}`,
       '}',
       '',
       'run_rc_command "$1"',

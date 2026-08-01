@@ -2,7 +2,6 @@ import { DatePipe } from '@angular/common'
 import { ChangeDetectionStrategy, Component, createEnvironmentInjector, DestroyRef, EnvironmentInjector, inject, OnInit, signal } from '@angular/core'
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop'
 import { FormControl, ReactiveFormsModule } from '@angular/forms'
-import { Router } from '@angular/router'
 import { NgbActiveModal, NgbModal } from '@ng-bootstrap/ng-bootstrap/modal'
 import { NgbTooltip } from '@ng-bootstrap/ng-bootstrap/tooltip'
 import { TranslatePipe, TranslateService } from '@ngx-translate/core'
@@ -13,6 +12,7 @@ import { debounceTime } from 'rxjs/operators'
 import { ApiService } from '@/app/core/communication/api.service'
 import { RESTORE_MODAL_DATA } from '@/app/core/modal-data-tokens'
 import { SettingsService } from '@/app/core/ui/settings.service'
+import { HttpErrorService } from '@/app/core/utilities/http-error.service'
 import { ScheduledBackup } from '@/app/modules/settings/backup/backup.interfaces'
 import { BackupService } from '@/app/modules/settings/backup/backup.service'
 import { RestoreComponent } from '@/app/modules/settings/backup/restore/restore.component'
@@ -35,8 +35,8 @@ export class BackupComponent implements OnInit {
   private $activeModal = inject(NgbActiveModal)
   private $api = inject(ApiService)
   private $backup = inject(BackupService)
+  private $errors = inject(HttpErrorService)
   private $modal = inject(NgbModal)
-  private $router = inject(Router)
   private $settings = inject(SettingsService)
   private $toastr = inject(ToastrService)
   private $translate = inject(TranslateService)
@@ -140,7 +140,7 @@ export class BackupComponent implements OnInit {
     } catch (error: any) {
       this.clicked.set(false)
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
     }
   }
 
@@ -151,7 +151,7 @@ export class BackupComponent implements OnInit {
       void this.getScheduledBackups()
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
     } finally {
       this.clicked.set(false)
     }
@@ -164,15 +164,15 @@ export class BackupComponent implements OnInit {
   // Private methods
   private async saveUiSettingChange(key: string, value: unknown): Promise<void> {
     try {
-      await this.$api.put('/config-editor/ui', { key, value })
+      await this.$api.patch('/config-editor/ui', { [key]: value })
 
       // Update the environment variable in the settings service
       this.$settings.setEnvItem(key, value)
 
-      this.showRestartToast()
+      this.$settings.showRestartToast()
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
     }
   }
 
@@ -191,35 +191,6 @@ export class BackupComponent implements OnInit {
       this.backupTime.set(data.next)
     } catch (error) {
       console.error(error)
-    }
-  }
-
-  private showRestartToast(): void {
-    if (!this.$settings.restartToastRef) {
-      this.$settings.restartToastRef = this.$toastr.info(
-        this.$translate.instant('settings.changes.saved'),
-        this.$translate.instant('menu.hbrestart.title'),
-        {
-          timeOut: 0,
-          tapToDismiss: true,
-          disableTimeOut: true,
-          positionClass: 'toast-bottom-right',
-          enableHtml: true,
-        },
-      )
-
-      if (this.$settings.restartToastRef) {
-        this.$settings.restartToastRef.onTap
-          ?.pipe(takeUntilDestroyed(this.destroyRef))
-          .subscribe(() => {
-            void this.$router.navigate(['/restart'])
-          })
-        this.$settings.restartToastRef.onHidden
-          ?.pipe(takeUntilDestroyed(this.destroyRef))
-          .subscribe(() => {
-            this.$settings.restartToastRef = null
-          })
-      }
     }
   }
 

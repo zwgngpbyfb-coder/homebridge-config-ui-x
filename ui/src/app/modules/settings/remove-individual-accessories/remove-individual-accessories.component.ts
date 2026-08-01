@@ -7,6 +7,7 @@ import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap/modal'
 import { TranslatePipe, TranslateService } from '@ngx-translate/core'
 import { ToastrService } from 'ngx-toastr'
 
+import { AccessoryOverviewCacheService } from '@/app/core/caching/accessory-overview-cache.service'
 import { ApiService } from '@/app/core/communication/api.service'
 import { REMOVE_INDIVIDUAL_ACCESSORIES_MODAL_DATA } from '@/app/core/modal-data-tokens'
 import { RE_CHAR_PAIRS } from '@/app/core/regex.constants'
@@ -25,6 +26,7 @@ import { SettingsService } from '@/app/core/ui/settings.service'
 export class RemoveIndividualAccessoriesComponent implements OnInit {
   // Injected dependencies
   private $activeModal = inject(NgbActiveModal)
+  private $accessoryOverview = inject(AccessoryOverviewCacheService)
   private $api = inject(ApiService)
   private $router = inject(Router)
   private $settings = inject(SettingsService)
@@ -34,6 +36,8 @@ export class RemoveIndividualAccessoriesComponent implements OnInit {
 
   // Public properties for component use
   public selectedBridge = this.modalData.selectedBridge
+  public highlightUuid = this.modalData.highlightUuid
+  public highlightCacheFile = this.modalData.highlightCacheFile
 
   // Signals
   public readonly pairings = signal<Pairing[]>([])
@@ -77,6 +81,14 @@ export class RemoveIndividualAccessoriesComponent implements OnInit {
     return this.toDelete().some(item => item.uuid === id && item.cacheFile === cacheFile && item.protocol === protocol)
   }
 
+  public shouldHighlight(uuid: string, cacheFile: string): boolean {
+    // Only highlight when there's more than one item to disambiguate from.
+    return !!this.highlightUuid
+      && this.selectedBridgeAccessories().length > 1
+      && uuid === this.highlightUuid
+      && cacheFile === this.highlightCacheFile
+  }
+
   public async removeAccessories(): Promise<void> {
     this.clicked.set(true)
 
@@ -107,6 +119,7 @@ export class RemoveIndividualAccessoriesComponent implements OnInit {
     // Use Promise.all to wait for all requests to complete
     try {
       await Promise.all(requests)
+      this.$accessoryOverview.invalidate()
       this.$toastr.success(this.$translate.instant('reset.accessory_ind.done'), this.$translate.instant('toast.title_success'))
       this.$activeModal.close()
       void this.$router.navigate(['/restart'], {
@@ -125,22 +138,10 @@ export class RemoveIndividualAccessoriesComponent implements OnInit {
 
   private async loadCachedAccessories(): Promise<void> {
     try {
-      // Build requests array - only fetch Matter accessories if feature is enabled
-      const requests: [Promise<any>, Promise<any>, Promise<any>] | [Promise<any>, Promise<any>] = this.isMatterSupported
-        ? [
-            this.$api.get('/server/cached-accessories'),
-            this.$api.get('/server/matter-accessories'),
-            this.$api.get('/server/pairings'),
-          ]
-        : [
-            this.$api.get('/server/cached-accessories'),
-            this.$api.get('/server/pairings'),
-          ]
+      const { hapAccessories: cachedAccessories, matterAccessories: rawMatterAccessories, pairings }
+        = await this.$accessoryOverview.get<CachedAccessory, CachedAccessory, Pairing>()
 
-      const results = await Promise.all(requests)
-      const cachedAccessories = results[0]
-      const matterAccessories = this.isMatterSupported ? results[1] : []
-      const pairings: Pairing[] = this.isMatterSupported ? results[2] : results[1]
+      const matterAccessories = this.isMatterSupported ? rawMatterAccessories : []
 
       const pairingMap = new Map<string, Pairing>(pairings.map((pairing: Pairing) => [pairing._id, { ...pairing, accessories: [] as CachedAccessory[] }]))
 
@@ -205,6 +206,11 @@ export class RemoveIndividualAccessoriesComponent implements OnInit {
         this.currentSelectedBridge.set(selectedBridgeId)
         this.accessoriesExist.set(true)
         this.selectedBridgeAccessories.set(this.pairings().find((pairing: Pairing) => pairing._id === selectedBridgeId)?.accessories || [])
+
+        // Wait for both Angular's @for render and the NgBootstrap modal fade-in (~150ms) before scrolling.
+        if (this.highlightUuid && this.selectedBridgeAccessories().length > 1) {
+          setTimeout(() => document.querySelector('.list-group-item-highlight')?.scrollIntoView({ block: 'center', behavior: 'smooth' }), 250)
+        }
       }
     } catch (error) {
       console.error(error)

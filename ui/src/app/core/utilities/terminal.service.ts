@@ -22,6 +22,10 @@ export class TerminalService {
   private dataDisposable: IDisposable | null = null
   private isInitializing = false
   private hasUserTyped = false
+  // Whether startSession() should grab keyboard focus. The full-page terminal wants
+  // this (you land there to type); the dashboard widget opts out so it doesn't pull
+  // focus and scroll the page down on first load.
+  private autoFocusOnStart = true
   private destroy$ = new Subject<void>()
   public term!: Terminal
 
@@ -33,6 +37,15 @@ export class TerminalService {
     if (this.dataDisposable) {
       this.dataDisposable.dispose()
       this.dataDisposable = null
+    }
+    // Remove socket event listeners before ending the connection. The socket
+    // is cached by WsService and outlives this terminal — any listener left
+    // behind would fire against the nulled `term` the next time the socket
+    // disconnects (e.g. WsService bouncing sockets on token rotation).
+    if (this.io && this.io.socket) {
+      this.io.socket.removeAllListeners('disconnect')
+      this.io.socket.removeAllListeners('stdout')
+      this.io.socket.removeAllListeners('process-exit')
     }
     if (this.io) {
       this.io.end!()
@@ -129,12 +142,13 @@ export class TerminalService {
     }
   }
 
-  public reconnectTerminal(targetElement: ElementRef, termOpts: ITerminalOptions = {}, elementResize?: Subject<any>): boolean {
+  public reconnectTerminal(targetElement: ElementRef, termOpts: ITerminalOptions = {}, elementResize?: Subject<any>, autoFocus = true): boolean {
     if (this.isInitializing) {
       return false
     }
 
     this.isInitializing = true
+    this.autoFocusOnStart = autoFocus
 
     // Handle element resize events
     this.elementResize = elementResize
@@ -226,16 +240,17 @@ export class TerminalService {
       return true
     } else {
       // No active connection, start fresh
-      return this.startTerminal(targetElement, termOpts, elementResize)
+      return this.startTerminal(targetElement, termOpts, elementResize, autoFocus)
     }
   }
 
-  public startTerminal(targetElement: ElementRef, termOpts: ITerminalOptions = {}, elementResize?: Subject<any>): boolean {
+  public startTerminal(targetElement: ElementRef, termOpts: ITerminalOptions = {}, elementResize?: Subject<any>, autoFocus = true): boolean {
     if (this.isInitializing) {
       return false
     }
 
     this.isInitializing = true
+    this.autoFocusOnStart = autoFocus
 
     // Handle element resize events
     this.elementResize = elementResize
@@ -275,9 +290,22 @@ export class TerminalService {
         this.startSession()
       })
 
-    // Handle disconnect events
+    // Strip any prior listeners on the cached socket — the WS namespace
+    // cache may hand back the same `socket` instance on a remount, and
+    // without this `startTerminal` would stack a fresh `disconnect`,
+    // `process-exit`, and `stdout` handler on top of the old ones every
+    // time the terminal widget was attached, doubling (then tripling)
+    // the user-visible output over time. `reconnectTerminal` already
+    // does the same cleanup before re-registering.
+    this.io.socket.removeAllListeners('disconnect')
+    this.io.socket.removeAllListeners('process-exit')
+    this.io.socket.removeAllListeners('stdout')
+
+    // Handle disconnect events. `term` may be gone while the listener is
+    // still attached (detachTerminal keeps the socket alive on purpose), so
+    // guard the write.
     this.io.socket.on('disconnect', () => {
-      this.term.write(
+      this.term?.write(
         '\n\r\n\rTerminal disconnected. Is the server running?\n\r\n\r',
       )
     })
@@ -338,6 +366,8 @@ export class TerminalService {
     })
     this.resize.next({ cols: this.term.cols, rows: this.term.rows })
     this.isInitializing = false
-    this.term.focus()
+    if (this.autoFocusOnStart) {
+      this.term.focus()
+    }
   }
 }

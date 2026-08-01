@@ -7,12 +7,17 @@ import process from 'node:process'
 import { ValidationPipe } from '@nestjs/common'
 import { FastifyAdapter } from '@nestjs/platform-fastify'
 import { Test } from '@nestjs/testing'
+import { WsException } from '@nestjs/websockets'
 import { copy, pathExists, remove } from 'fs-extra'
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { generate, generateSecret } from 'otplib'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { AuthModule } from '../../src/core/auth/auth.module.js'
 import { AuthService } from '../../src/core/auth/auth.service.js'
+import { WsAdminGuard } from '../../src/core/auth/guards/ws-admin-guard.js'
+import { WsGuard } from '../../src/core/auth/guards/ws.guard.js'
 import { ConfigService } from '../../src/core/config/config.service.js'
+import { PluginsService } from '../../src/modules/plugins/plugins.service.js'
 
 import '../../src/global-defaults.js'
 
@@ -237,6 +242,43 @@ describe('AuthController (e2e)', () => {
     expect(ssl).not.toHaveProperty('passphrase')
   })
 
+  it('GET /auth/settings (unauthenticated - hasInstalledPlugins absent)', async () => {
+    const res = await app.inject({
+      method: 'GET',
+      path: '/auth/settings',
+    })
+
+    expect(res.statusCode).toBe(200)
+    expect(res.json().env).not.toHaveProperty('hasInstalledPlugins')
+  })
+
+  it('GET /auth/settings (authenticated - exposes hasInstalledPlugins)', async () => {
+    const accessToken = (await app.inject({
+      method: 'POST',
+      path: '/auth/login',
+      payload: {
+        username: 'admin',
+        password: 'admin',
+      },
+    })).json().access_token
+
+    // /auth/settings only reads the flag from the warm installed-plugins
+    // cache and never triggers the scan inline (it must not block the
+    // bootstrap/login path). Warm the cache first so the flag is exposed.
+    await app.get(PluginsService, { strict: false }).getInstalledPlugins()
+
+    const res = await app.inject({
+      method: 'GET',
+      path: '/auth/settings',
+      headers: {
+        authorization: `bearer ${accessToken}`,
+      },
+    })
+
+    expect(res.statusCode).toBe(200)
+    expect(typeof res.json().env.hasInstalledPlugins).toBe('boolean')
+  })
+
   it('POST /auth/refresh (valid token)', async () => {
     const accessToken = (await app.inject({
       method: 'POST',
@@ -261,6 +303,18 @@ describe('AuthController (e2e)', () => {
     expect(res.json()).toHaveProperty('expires_in')
     // Verify the token is valid (length and structure) - JWT uses base64url which includes - and _ chars
     expect(res.json().access_token).toMatch(RE_JWT)
+
+    // #2893/#2894: bootstrap mints hb-session by calling refresh with the
+    // restored Bearer token. The Set-Cookie must be present and scoped to
+    // the custom plugin UI path so CookieAuthGuard can accept the iframe.
+    const setCookie = res.headers['set-cookie']
+    const cookieHeaders = Array.isArray(setCookie) ? setCookie : setCookie ? [setCookie] : []
+    const hbSession = cookieHeaders.find(c => c.startsWith('hb-session='))
+    expect(hbSession).toBeTruthy()
+    expect(hbSession).toContain('HttpOnly')
+    expect(hbSession).toContain('Path=/api/plugins/settings-ui/')
+    const cookieValue = hbSession!.slice('hb-session='.length).split(';')[0]
+    expect(cookieValue).toMatch(RE_JWT)
   })
 
   it('POST /auth/refresh (invalid token)', async () => {
@@ -275,6 +329,124 @@ describe('AuthController (e2e)', () => {
     expect(res.statusCode).toBe(401)
   })
 
+  it('setup-wizard token is rejected once setup wizard completes', async () => {
+    // Mint a wizard token (allowed only while setup is incomplete).
+    configService.setupWizardComplete = false
+    const wizardToken = (await authService.generateSetupWizardToken()).access_token
+    configService.setupWizardComplete = true
+
+    const res = await app.inject({
+      method: 'GET',
+      path: '/auth/check',
+      headers: {
+        authorization: `bearer ${wizardToken}`,
+      },
+    })
+
+    expect(res.statusCode).toBe(401)
+  })
+
+  it('WsGuard rejects + disconnects when the handshake token is missing', async () => {
+    const disconnect = vi.fn()
+    const context: any = {
+      switchToWs: () => ({
+        getClient: () => ({
+          handshake: { query: {} },
+          disconnect,
+        }),
+      }),
+    }
+    const guard = new WsGuard(configService)
+    await expect(guard.canActivate(context)).rejects.toThrow(WsException)
+    expect(disconnect).toHaveBeenCalled()
+  })
+
+  it('WsGuard rejects + disconnects when the handshake token is malformed', async () => {
+    const disconnect = vi.fn()
+    const context: any = {
+      switchToWs: () => ({
+        getClient: () => ({
+          handshake: { query: { token: 'not.a.valid.jwt' } },
+          disconnect,
+        }),
+      }),
+    }
+    const guard = new WsGuard(configService)
+    await expect(guard.canActivate(context)).rejects.toThrow(WsException)
+    expect(disconnect).toHaveBeenCalled()
+  })
+
+  it('WsGuard rejects + disconnects an expired token', async () => {
+    const jwt = await import('jsonwebtoken')
+    const expiredToken = jwt.sign(
+      {
+        username: 'admin',
+        name: 'admin',
+        admin: true,
+        instanceId: configService.instanceId,
+        iat: Math.floor(Date.now() / 1000) - 3600,
+        exp: Math.floor(Date.now() / 1000) - 60,
+      },
+      configService.secrets.secretKey,
+    )
+    const disconnect = vi.fn()
+    const context: any = {
+      switchToWs: () => ({
+        getClient: () => ({
+          handshake: { query: { token: expiredToken } },
+          disconnect,
+        }),
+      }),
+    }
+    const guard = new WsGuard(configService)
+    await expect(guard.canActivate(context)).rejects.toThrow(WsException)
+    expect(disconnect).toHaveBeenCalled()
+  })
+
+  it('WsAdminGuard rejects a non-admin user even with a valid token', async () => {
+    const jwt = await import('jsonwebtoken')
+    const nonAdminToken = jwt.sign(
+      {
+        username: 'someone',
+        name: 'Someone',
+        admin: false,
+        instanceId: configService.instanceId,
+      },
+      configService.secrets.secretKey,
+    )
+    const disconnect = vi.fn()
+    const context: any = {
+      switchToWs: () => ({
+        getClient: () => ({
+          handshake: { query: { token: nonAdminToken } },
+          disconnect,
+        }),
+      }),
+    }
+    const guard = new WsAdminGuard(configService)
+    expect(await guard.canActivate(context)).toBe(false)
+  })
+
+  it('WsGuard disconnects setup-wizard token once setup wizard completes', async () => {
+    configService.setupWizardComplete = false
+    const wizardToken = (await authService.generateSetupWizardToken()).access_token
+    configService.setupWizardComplete = true
+
+    const disconnect = vi.fn()
+    const context: any = {
+      switchToWs: () => ({
+        getClient: () => ({
+          handshake: { query: { token: wizardToken } },
+          disconnect,
+        }),
+      }),
+    }
+
+    const guard = new WsGuard(configService)
+    await expect(guard.canActivate(context)).rejects.toThrow(WsException)
+    expect(disconnect).toHaveBeenCalled()
+  })
+
   it('POST /auth/refresh (no token)', async () => {
     const res = await app.inject({
       method: 'POST',
@@ -282,6 +454,52 @@ describe('AuthController (e2e)', () => {
     })
 
     expect(res.statusCode).toBe(401)
+  })
+
+  it('addUser: parallel adds get distinct ids and no usernames are lost', async () => {
+    // Without per-path serialisation both addUser() calls would read
+    // the same baseline auth.json, derive the same next id, and the
+    // second write would clobber the first.
+    const users = await authService.getUsers()
+    const baseline = users.length
+
+    const results = await Promise.all([
+      authService.addUser({ name: 'Race A', username: 'race-add-a', password: 'race-pw-a', admin: false } as any),
+      authService.addUser({ name: 'Race B', username: 'race-add-b', password: 'race-pw-b', admin: false } as any),
+    ])
+
+    expect(results[0].id).not.toBe(results[1].id)
+
+    const after = await authService.getUsers()
+    expect(after.length).toBe(baseline + 2)
+    expect(after.find(u => u.username === 'race-add-a')).toBeDefined()
+    expect(after.find(u => u.username === 'race-add-b')).toBeDefined()
+    const ids = after.map(u => u.id)
+    expect(new Set(ids).size).toBe(ids.length)
+  })
+
+  it('verifyOtpToken: parallel duplicate codes can only succeed once', async () => {
+    // Two parallel requests with the same captured TOTP code must not
+    // both authenticate — the cache slot has to be reserved before
+    // awaiting verify(), not after.
+    const otpSecret = generateSecret()
+    const user = {
+      id: 99,
+      username: 'otp-race-test',
+      name: 'OTP Race',
+      admin: false,
+      otpActive: true,
+      otpSecret,
+    }
+
+    const code = await generate({ secret: otpSecret })
+
+    const [r1, r2] = await Promise.all([
+      authService.verifyOtpToken(user as any, code),
+      authService.verifyOtpToken(user as any, code),
+    ])
+
+    expect([r1, r2].filter(Boolean)).toHaveLength(1)
   })
 
   afterAll(async () => {

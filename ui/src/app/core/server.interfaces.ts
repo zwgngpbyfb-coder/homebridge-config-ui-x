@@ -12,6 +12,18 @@ export interface HomebridgeStatusMatterUpdate {
   serialNumber?: string
   commissioned?: boolean
   deviceCount?: number
+  /**
+   * When true, the Matter bridge node itself is not advertised but plugins
+   * may still publish external Matter accessories. Only set by Homebridge
+   * >= 2.0.3-beta.26.
+   */
+  externalsOnly?: boolean
+}
+
+export interface HomebridgeStatusHapUpdate {
+  enabled: boolean
+  /** When true, the bridge accessory itself is not published but plugins may still publish external HAP accessories. */
+  externalsOnly?: boolean
 }
 
 export interface HomebridgeStatusResponse {
@@ -22,6 +34,7 @@ export interface HomebridgeStatusResponse {
   paired: boolean
   packageVersion: string
   status: HomebridgeStatus
+  hap?: HomebridgeStatusHapUpdate
   matter?: HomebridgeStatusMatterUpdate
 }
 
@@ -59,9 +72,24 @@ export interface ChildBridgeStatusResponse {
   /** Manually stopped flag */
   manuallyStopped: boolean
 
+  /**
+   * HAP configuration for this child bridge.
+   *
+   * Older Homebridge versions used a boolean (`true`/`false`/undefined for default).
+   * Homebridge >= 2.0.3-beta.26 sends the nested object form. Newer runtimes
+   * may include `externalsOnly` and `disableIdentifyingMaterial`. Both shapes
+   * are typed here so the UI can render against either; feature flags decide
+   * which properties are available at runtime.
+   */
+  hap?: boolean | { enabled?: boolean, externalsOnly?: boolean, disableIdentifyingMaterial?: boolean }
+
   /** Matter configuration */
   matterConfig?: {
     port?: number
+    /** When false, Matter is configured but disabled in place (storage preserved). */
+    enabled?: boolean
+    /** When true, the Matter bridge node itself is not advertised but plugins may publish external Matter accessories. */
+    externalsOnly?: boolean
   }
 
   /** Matter identifier (filesystem storage key) */

@@ -62,6 +62,7 @@ export interface EnvInterface {
   plugins?: {
     hideUpdatesFor?: string[]
     showBetasFor?: string[]
+    hideChildBridgeSetupFor?: string[]
   }
   nodeUpdatePolicy?: NodeUpdatePolicy
   homebridgeUpdatePolicy?: HomebridgeUpdatePolicy
@@ -83,6 +84,7 @@ export interface EnvInterface {
   }
   homebridgePackagePath?: string
   disableServerMetricsMonitoring?: boolean
+  hasInstalledPlugins?: boolean
 }
 
 export interface AppSettingsInterface {

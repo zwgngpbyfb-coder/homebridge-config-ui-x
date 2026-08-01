@@ -13,12 +13,14 @@ import type { HomebridgeIpcService } from '../core/homebridge-ipc/homebridge-ipc
 import type { BasePlatform } from './base-platform.js'
 
 import { Buffer } from 'node:buffer'
-import { execSync, fork } from 'node:child_process'
+import { execFileSync, execSync, fork } from 'node:child_process'
+import { randomInt } from 'node:crypto'
 import { chownSync, createReadStream, createWriteStream, existsSync } from 'node:fs'
 import { mkdtemp, open, readFile, rename, stat } from 'node:fs/promises'
 import { arch, cpus, homedir, platform, release, tmpdir, type } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
+import { StringDecoder } from 'node:string_decoder'
 import { fileURLToPath } from 'node:url'
 
 import axios from 'axios'
@@ -32,6 +34,7 @@ import { extract } from 'tar'
 import { check as tcpCheck } from 'tcp-port-used'
 
 import { RE_COLON, RE_NON_SCOPED, RE_PLUGIN_NAME, RE_SCOPED, RE_SERVICE_NAME } from '../core/regex.constants.js'
+import { Logger } from './logger.js'
 import { DarwinInstaller } from './platforms/darwin.js'
 import { FreeBSDInstaller } from './platforms/freebsd.js'
 import { LinuxInstaller } from './platforms/linux.js'
@@ -42,8 +45,10 @@ process.title = 'hb-service'
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
 
+type Action = 'install' | 'uninstall' | 'start' | 'stop' | 'restart' | 'rebuild' | 'run' | 'add' | 'remove' | 'logs' | 'view' | 'update-node' | 'update-homebridge' | 'before-start' | 'status'
+
 export class HomebridgeServiceHelper {
-  public action: 'install' | 'uninstall' | 'start' | 'stop' | 'restart' | 'rebuild' | 'run' | 'add' | 'remove' | 'logs' | 'view' | 'update-node' | 'before-start' | 'status'
+  public action: Action
   public selfPath = __filename
   public serviceName = 'Homebridge'
   public storagePath: string
@@ -52,7 +57,8 @@ export class HomebridgeServiceHelper {
   public enableHbServicePluginManagement = false
   public asUser: string
   public addGroup: string
-  private log: WriteStream | NodeJS.WriteStream
+  public _logger: Logger
+  public logFile: WriteStream | NodeJS.WriteStream
   private homebridgeModulePath: string
   private homebridgePackage: { version: string, bin: { homebridge: string } }
   private homebridgeBinary: string
@@ -80,6 +86,13 @@ export class HomebridgeServiceHelper {
     return resolve(this.storagePath, 'homebridge.log')
   }
 
+  get logger(): Logger {
+    if (!this._logger) {
+      this._logger = new Logger(this)
+    }
+    return this._logger
+  }
+
   constructor() {
     // Check the node.js version
     this.nodeVersionCheck()
@@ -99,7 +112,7 @@ export class HomebridgeServiceHelper {
         this.installer = new FreeBSDInstaller(this)
         break
       default:
-        this.logger(`ERROR: This command is not supported on ${platform()}.`, 'fail')
+        this.logger.error(`ERROR: This command is not supported on ${platform()}.`)
         process.exit(1)
     }
 
@@ -140,12 +153,12 @@ export class HomebridgeServiceHelper {
     switch (this.action) {
       case 'install': {
         this.nvmCheck()
-        this.logger(`Installing ${this.serviceName} service...`)
+        this.logger.log(`Installing ${this.serviceName} service...`)
         this.installer.install()
         break
       }
       case 'uninstall': {
-        this.logger(`Removing ${this.serviceName} service...`)
+        this.logger.log(`Removing ${this.serviceName} service...`)
         this.installer.uninstall()
         break
       }
@@ -158,12 +171,12 @@ export class HomebridgeServiceHelper {
         break
       }
       case 'restart': {
-        this.logger(`Restarting ${this.serviceName} service...`)
+        this.logger.log(`Restarting ${this.serviceName} service...`)
         this.installer.restart()
         break
       }
       case 'rebuild': {
-        this.logger(`Rebuilding for Node.js ${process.version}...`)
+        this.logger.log(`Rebuilding for Node.js ${process.version}...`)
         this.installer.rebuild(program.args.includes('--all'))
         break
       }
@@ -189,6 +202,10 @@ export class HomebridgeServiceHelper {
       }
       case 'update-node': {
         this.checkForNodejsUpdates(program.args.length === 2 ? program.args[1] : null)
+        break
+      }
+      case 'update-homebridge': {
+        this.installer.updateHomebridgePackage()
         break
       }
       case 'before-start': {
@@ -219,27 +236,11 @@ export class HomebridgeServiceHelper {
         console.log('    logs                             tails the homebridge service logs')
         console.log('    view                             views the homebridge service logs for 30 seconds')
         console.log('    update-node [version]            update Node.js')
+        console.log('    update-homebridge                update Homebridge apt package')
         console.log('\nSee the wiki for help with hb-service: https://homebridge.io/w/JTtHK \n')
 
         process.exit(1)
       }
-    }
-  }
-
-  /**
-   * Logger function, log to homebridge.log file when possible
-   */
-  public logger(msg: string, level: 'info' | 'succeed' | 'fail' | 'warn' = 'info') {
-    if (this.action === 'run') {
-      msg = `\x1B[37m[${new Date().toLocaleString()}]\x1B[0m `
-        + `\x1B[36m[HB Supervisor]\x1B[0m ${msg}`
-      if (this.log) {
-        this.log.write(`${msg}\n`)
-      } else {
-        console.log(msg)
-      }
-    } else {
-      ora()[level](msg)
     }
   }
 
@@ -249,7 +250,7 @@ export class HomebridgeServiceHelper {
   private setEnv() {
     // Ensure service name is valid
     if (!RE_SERVICE_NAME.test(this.serviceName)) {
-      this.logger('Service name must not contain spaces or special characters.', 'fail')
+      this.logger.error('Service name must not contain spaces or special characters.')
       process.exit(1)
     }
 
@@ -265,7 +266,7 @@ export class HomebridgeServiceHelper {
     // Certain commands are not supported when running in Docker
     if (process.env.CONFIG_UI_VERSION && process.env.HOMEBRIDGE_VERSION && process.env.QEMU_ARCH) {
       if (platform() === 'linux' && ['install', 'uninstall', 'start', 'stop', 'restart', 'logs'].includes(this.action)) {
-        this.logger(`Sorry, the ${this.action} command is not supported in Docker.`, 'fail')
+        this.logger.error(`Sorry, the ${this.action} command is not supported in Docker.`)
         process.exit(1)
       }
     }
@@ -298,16 +299,16 @@ export class HomebridgeServiceHelper {
    */
   private async startLog() {
     if (this.stdout === true) {
-      this.log = process.stdout
+      this.logFile = process.stdout
       return
     }
 
     // Work out the log path
-    this.logger(`Logging to ${this.logPath}.`)
+    this.logger.debug(`Logging to ${this.logPath}.`)
 
     // Redirect all stdout to the log file
-    this.log = createWriteStream(this.logPath, { flags: 'a' })
-    process.stdout.write = process.stderr.write = this.log.write.bind(this.log)
+    this.logFile = createWriteStream(this.logPath, { flags: 'a' })
+    process.stdout.write = process.stderr.write = this.logFile.write.bind(this.logFile)
   }
 
   private async readConfig() {
@@ -344,16 +345,30 @@ export class HomebridgeServiceHelper {
       const logStartPosition = logStats.size - truncateSize
       const logBuffer = Buffer.alloc(truncateSize)
       const logFileHandle = await open(this.logPath, 'a+')
-      await logFileHandle.read(logBuffer, 0, truncateSize, logStartPosition)
 
-      // Truncate the existing file
-      await logFileHandle.truncate()
-
-      // Re-write the truncated log file
-      await logFileHandle.write(logBuffer)
-      await logFileHandle.close()
+      // Cork the WriteStream `this.log` (the FD that process.stdout /
+      // process.stderr are routed through) so concurrent log lines
+      // don't interleave with the truncate-then-rewrite sequence.
+      // Without the cork, lines emitted between truncate() and the
+      // final write() land out of order — and on some filesystems
+      // leave sparse \0 bytes between the truncated tail and the new
+      // content.
+      const corked = this.logFile && typeof (this.logFile as any).cork === 'function'
+      if (corked) {
+        (this.logFile as any).cork()
+      }
+      try {
+        await logFileHandle.read(logBuffer, 0, truncateSize, logStartPosition)
+        await logFileHandle.truncate()
+        await logFileHandle.write(logBuffer)
+      } finally {
+        await logFileHandle.close()
+        if (corked) {
+          (this.logFile as any).uncork()
+        }
+      }
     } catch (e) {
-      this.logger(`Failed to truncate log file: ${e.message}.`, 'fail')
+      this.logger.error(`Failed to truncate log file: ${e.message}.`)
     }
   }
 
@@ -362,13 +377,13 @@ export class HomebridgeServiceHelper {
    */
   private async launch() {
     if (platform() !== 'win32' && process.getuid() === 0 && !this.allowRunRoot) {
-      this.logger('The hb-service run command should not be executed as root.')
-      this.logger('Use the --allow-root flag to force the service to run as the root user.')
+      this.logger.log('The hb-service run command should not be executed as root.')
+      this.logger.log('Use the --allow-root flag to force the service to run as the root user.')
       process.exit(0)
     }
 
-    this.logger(`Homebridge storage path: ${this.storagePath}.`)
-    this.logger(`Homebridge config path: ${process.env.UIX_CONFIG_PATH}.`)
+    this.logger.debug(`Homebridge storage path: ${this.storagePath}.`)
+    this.logger.debug(`Homebridge config path: ${process.env.UIX_CONFIG_PATH}.`)
 
     // Start the interval to truncate the logs every two hours
     setInterval(() => {
@@ -387,21 +402,21 @@ export class HomebridgeServiceHelper {
       await this.configCheck()
 
       // Log os info
-      this.logger(`OS: ${type()} ${release()} ${arch()}.`)
-      this.logger(`Node.js ${process.version} ${process.execPath}.`)
+      this.logger.debug(`OS: ${type()} ${release()} ${arch()}.`)
+      this.logger.debug(`Node.js ${process.version} ${process.execPath}.`)
 
       // Work out the homebridge binary path
       this.homebridgeBinary = await this.findHomebridgePath()
-      this.logger(`Homebridge path: ${this.homebridgeBinary}.`)
+      this.logger.debug(`Homebridge path: ${this.homebridgeBinary}.`)
 
       // Load startup options if they exist
       await this.loadHomebridgeStartupOptions()
 
       // Get the standalone ui binary on this system
       this.uiBinary = resolve(process.env.UIX_BASE_PATH, 'dist', 'bin', 'standalone.js')
-      this.logger(`UI path: ${this.uiBinary}.`)
+      this.logger.debug(`UI path: ${this.uiBinary}.`)
     } catch (e) {
-      this.logger(e.message)
+      this.logger.log(e.message)
       process.exit(1)
     }
 
@@ -413,12 +428,12 @@ export class HomebridgeServiceHelper {
 
     // Tell the ui what homebridge we are running initially (this is refreshed when Homebridge is restarted)
     if (this.ipcService && this.homebridgePackage) {
-      this.ipcService.setHomebridgeVersion(this.homebridgePackage.version)
+      this.ipcService.setHomebridgeVersion(this.homebridgePackage.version, this.homebridgeModulePath)
     }
 
     // Delay the launch of homebridge on Raspberry Pi 1/Zero by 20 seconds
     if (cpus().length === 1 && arch() === 'arm') {
-      this.logger('Delaying Homebridge startup by 20 seconds on low powered server.')
+      this.logger.log('Delaying Homebridge startup by 20 seconds on low powered server.')
       setTimeout(() => {
         this.runHomebridge()
       }, 20000)
@@ -432,7 +447,7 @@ export class HomebridgeServiceHelper {
    */
   private startExitHandler() {
     const exitHandler = () => {
-      this.logger('Stopping services...')
+      this.logger.debug('Stopping services...')
       try {
         this.homebridge.kill()
       } catch (e) {}
@@ -454,8 +469,8 @@ export class HomebridgeServiceHelper {
    */
   private runHomebridge() {
     if (!this.homebridgeBinary || !pathExistsSync(this.homebridgeBinary)) {
-      this.logger('Could not find Homebridge. Make sure you have installed Homebridge using the -g flag then restart.', 'fail')
-      this.logger('npm install -g --unsafe-perm homebridge', 'fail')
+      this.logger.error('Could not find Homebridge. Make sure you have installed Homebridge using the -g flag then restart.')
+      this.logger.error('npm install -g homebridge')
       return
     }
 
@@ -466,11 +481,11 @@ export class HomebridgeServiceHelper {
     }
 
     if (this.homebridgeOpts.length) {
-      this.logger(`Starting Homebridge with extra flags: ${this.homebridgeOpts.join(' ')}.`)
+      this.logger.debug(`Starting Homebridge with extra flags: ${this.homebridgeOpts.join(' ')}.`)
     }
 
     if (Object.keys(this.homebridgeCustomEnv).length) {
-      this.logger(`Starting Homebridge with custom env: ${JSON.stringify(this.homebridgeCustomEnv)}.`)
+      this.logger.debug(`Starting Homebridge with custom env: ${JSON.stringify(this.homebridgeCustomEnv)}.`)
     }
 
     // Env setup
@@ -507,20 +522,55 @@ export class HomebridgeServiceHelper {
     // Let the ipc service know of the new process
     if (this.ipcService) {
       this.ipcService.setHomebridgeProcess(this.homebridge)
-      this.ipcService.setHomebridgeVersion(this.homebridgePackage.version)
+      this.ipcService.setHomebridgeVersion(this.homebridgePackage.version, this.homebridgeModulePath)
     }
 
-    this.logger(`Started Homebridge v${this.homebridgePackage.version} with PID: ${this.homebridge.pid}.`)
+    this.logger.success(`Started Homebridge v${this.homebridgePackage.version} with PID: ${this.homebridge.pid}.`)
+
+    // Buffer per-stream output and flush whole lines so concurrent
+    // stdout/stderr writes don't interleave mid-line in the log file.
+    const outDecoder = new StringDecoder('utf8')
+    const errDecoder = new StringDecoder('utf8')
+    let outBuf = ''
+    let errBuf = ''
+    const flushLines = (key: 'out' | 'err') => {
+      const buf = key === 'out' ? outBuf : errBuf
+      let consumed = 0
+      let idx = buf.indexOf('\n', consumed)
+      while (idx !== -1) {
+        this.logFile.write(buf.slice(consumed, idx + 1))
+        consumed = idx + 1
+        idx = buf.indexOf('\n', consumed)
+      }
+      const remainder = buf.slice(consumed)
+      if (key === 'out') {
+        outBuf = remainder
+      } else {
+        errBuf = remainder
+      }
+    }
 
     this.homebridge.stdout.on('data', (data) => {
-      this.log.write(data)
+      outBuf += outDecoder.write(data)
+      flushLines('out')
     })
 
     this.homebridge.stderr.on('data', (data) => {
-      this.log.write(data)
+      errBuf += errDecoder.write(data)
+      flushLines('err')
     })
 
     this.homebridge.on('close', (code, signal) => {
+      outBuf += outDecoder.end()
+      errBuf += errDecoder.end()
+      if (outBuf) {
+        this.logFile.write(outBuf.endsWith('\n') ? outBuf : `${outBuf}\n`)
+        outBuf = ''
+      }
+      if (errBuf) {
+        this.logFile.write(errBuf.endsWith('\n') ? errBuf : `${errBuf}\n`)
+        errBuf = ''
+      }
       this.handleHomebridgeClose(code, signal)
     })
   }
@@ -531,13 +581,13 @@ export class HomebridgeServiceHelper {
    * @param signal
    */
   private handleHomebridgeClose(code: number, signal: string) {
-    this.logger(`Homebridge process ended. Code: ${code}, signal: ${signal}.`)
+    this.logger.log(`Homebridge process ended. Code: ${code}, signal: ${signal}.`)
 
     this.checkForStaleHomebridgeProcess()
     this.refreshHomebridgePackage()
 
     setTimeout(() => {
-      this.logger('Restarting Homebridge...')
+      this.logger.log('Restarting Homebridge...')
       this.runHomebridge()
     }, 5000)
   }
@@ -556,7 +606,7 @@ export class HomebridgeServiceHelper {
       // Extract services
       this.ipcService = ui.get(main.HomebridgeIpcService)
     } catch (e) {
-      this.logger('The user interface threw an unhandled error.')
+      this.logger.log('The user interface threw an unhandled error.')
       console.error(e)
 
       setTimeout(() => {
@@ -632,10 +682,10 @@ export class HomebridgeServiceHelper {
       if (await pathExists(this.homebridgeModulePath)) {
         this.homebridgePackage = await readJson(join(this.homebridgeModulePath, 'package.json'))
       } else {
-        this.logger(`Homebridge not longer found at ${this.homebridgeModulePath}.`, 'fail')
+        this.logger.error(`Homebridge not longer found at ${this.homebridgeModulePath}.`)
         this.homebridgeModulePath = undefined
         this.homebridgeBinary = await this.findHomebridgePath()
-        this.logger(`Found new Homebridge path: ${this.homebridgeBinary}.`)
+        this.logger.log(`Found new Homebridge path: ${this.homebridgeBinary}.`)
       }
     } catch (e) {
       console.log(e)
@@ -648,7 +698,7 @@ export class HomebridgeServiceHelper {
   private nodeVersionCheck() {
     // 64 = v10;
     if (Number.parseInt(process.versions.modules, 10) < 64) {
-      this.logger(`Node.js v10.13.0 or greater is required, current: ${process.version}.`, 'fail')
+      this.logger.error(`Node.js v10.13.0 or greater is required, current: ${process.version}.`)
       process.exit(1)
     }
   }
@@ -658,12 +708,11 @@ export class HomebridgeServiceHelper {
    */
   private nvmCheck() {
     if (process.execPath.includes('nvm') && platform() === 'linux') {
-      this.logger(
+      this.logger.warn(
         'WARNING: It looks like you are running Node.js via NVM (Node Version Manager).\n'
         + '  Using hb-service with NVM may not work unless you have configured NVM for the\n'
         + '  user this service will run as. See https://homebridge.io/w/JUZ2g for instructions on how\n'
         + '  to remove NVM, then follow the wiki instructions to install Node.js and Homebridge.',
-        'warn',
       )
     }
   }
@@ -689,7 +738,7 @@ export class HomebridgeServiceHelper {
 
     console.log('')
 
-    this.logger('Homebridge setup complete.', 'succeed')
+    this.logger.success('Homebridge setup complete.')
   }
 
   /**
@@ -698,9 +747,9 @@ export class HomebridgeServiceHelper {
   public async portCheck() {
     const inUse = await tcpCheck(this.uiPort)
     if (inUse) {
-      this.logger(`Port ${this.uiPort} is already in use by another process on this host.`, 'fail')
-      this.logger('You can specify another port using the --port flag, e.g.:', 'fail')
-      this.logger(`hb-service ${this.action} --port 8581`, 'fail')
+      this.logger.error(`Port ${this.uiPort} is already in use by another process on this host.`)
+      this.logger.error('You can specify another port using the --port flag, e.g.:')
+      this.logger.error(`hb-service ${this.action} --port 8581`)
       process.exit(1)
     }
   }
@@ -710,12 +759,12 @@ export class HomebridgeServiceHelper {
    */
   public async storagePathCheck() {
     if (platform() === 'darwin' && !await pathExists(dirname(this.storagePath))) {
-      this.logger(`Cannot create Homebridge storage directory, base path does not exist: ${dirname(this.storagePath)}.`, 'fail')
+      this.logger.error(`Cannot create Homebridge storage directory, base path does not exist: ${dirname(this.storagePath)}.`)
       process.exit(1)
     }
 
     if (!await pathExists(this.storagePath)) {
-      this.logger(`Creating Homebridge directory: ${this.storagePath}.`)
+      this.logger.log(`Creating Homebridge directory: ${this.storagePath}.`)
       await mkdirp(this.storagePath)
       await this.chownPath(this.storagePath)
     }
@@ -730,7 +779,7 @@ export class HomebridgeServiceHelper {
     let restartRequired = false
 
     if (!await pathExists(process.env.UIX_CONFIG_PATH)) {
-      this.logger(`Creating default config.json: ${process.env.UIX_CONFIG_PATH}.`)
+      this.logger.log(`Creating default config.json: ${process.env.UIX_CONFIG_PATH}.`)
       await this.createDefaultConfig()
       restartRequired = true
     }
@@ -746,7 +795,7 @@ export class HomebridgeServiceHelper {
 
       // If the config block does not exist, then create it
       if (!uiConfigBlock) {
-        this.logger(`Adding missing UI platform block to ${process.env.UIX_CONFIG_PATH}.`, 'info')
+        this.logger.log(`Adding missing UI platform block to ${process.env.UIX_CONFIG_PATH}.`)
         uiConfigBlock = await this.createDefaultUiConfig()
         currentConfig.platforms.push(uiConfigBlock)
         saveRequired = true
@@ -756,7 +805,7 @@ export class HomebridgeServiceHelper {
       // Ensure the port is set
       if (this.action !== 'install' && typeof uiConfigBlock.port !== 'number') {
         uiConfigBlock.port = await this.getLastKnownUiPort()
-        this.logger(`Added missing port number to UI config: ${uiConfigBlock.port}.`, 'info')
+        this.logger.log(`Added missing port number to UI config: ${uiConfigBlock.port}.`)
         saveRequired = true
         restartRequired = true
       }
@@ -766,7 +815,7 @@ export class HomebridgeServiceHelper {
         // Correct the port
         if (uiConfigBlock.port !== this.uiPort) {
           uiConfigBlock.port = this.uiPort
-          this.logger(`Homebridge UI port in ${process.env.UIX_CONFIG_PATH} changed to: ${this.uiPort}.`, 'warn')
+          this.logger.warn(`Homebridge UI port in ${process.env.UIX_CONFIG_PATH} changed to: ${this.uiPort}.`)
         }
         // Delete unnecessary config
         delete uiConfigBlock.restart
@@ -778,7 +827,7 @@ export class HomebridgeServiceHelper {
       // Ensure the ui port is defined and is a number
       if (typeof uiConfigBlock.port !== 'number') {
         uiConfigBlock.port = await this.getLastKnownUiPort()
-        this.logger(`Added missing port number to UI config: ${uiConfigBlock.port}.`, 'info')
+        this.logger.log(`Added missing port number to UI config: ${uiConfigBlock.port}.`)
         saveRequired = true
         restartRequired = true
       }
@@ -786,21 +835,21 @@ export class HomebridgeServiceHelper {
       // Check the bridge section exists
       if (!currentConfig.bridge) {
         currentConfig.bridge = await this.generateBridgeConfig()
-        this.logger('Added missing Homebridge bridge section to the config.json.', 'info')
+        this.logger.log('Added missing Homebridge bridge section to the config.json.')
         saveRequired = true
       }
 
       // Ensure port is set in bridge config
       if (!currentConfig.bridge.port) {
         currentConfig.bridge.port = await this.generatePort()
-        this.logger(`Added port to the Homebridge bridge section of the config.json: ${currentConfig.bridge.port}.`, 'info')
+        this.logger.log(`Added port to the Homebridge bridge section of the config.json: ${currentConfig.bridge.port}.`)
         saveRequired = true
       }
 
       // Ensure bridge port is not the same as the UI port
       if ((uiConfigBlock && currentConfig.bridge.port === uiConfigBlock.port) || currentConfig.bridge.port === 8080) {
         currentConfig.bridge.port = await this.generatePort()
-        this.logger(`Bridge port must not be the same as the UI port. Changing bridge port to: ${currentConfig.bridge.port}.`, 'info')
+        this.logger.log(`Bridge port must not be the same as the UI port. Changing bridge port to: ${currentConfig.bridge.port}.`)
         saveRequired = true
       }
 
@@ -808,7 +857,7 @@ export class HomebridgeServiceHelper {
       if (currentConfig.plugins && Array.isArray(currentConfig.plugins)) {
         if (!currentConfig.plugins.includes('homebridge-config-ui-x')) {
           currentConfig.plugins.push('homebridge-config-ui-x')
-          this.logger('Added Homebridge UI to the plugins array in the config.json.', 'info')
+          this.logger.log('Added Homebridge UI to the plugins array in the config.json.')
           saveRequired = true
         }
       }
@@ -818,8 +867,8 @@ export class HomebridgeServiceHelper {
       }
     } catch (e) {
       const backupFile = resolve(this.storagePath, `config.json.invalid.${Date.now().toString()}`)
-      this.logger(`${process.env.UIX_CONFIG_PATH} does not contain valid JSON.`, 'warn')
-      this.logger(`Invalid config.json file has been backed up to ${backupFile}.`, 'warn')
+      this.logger.warn(`${process.env.UIX_CONFIG_PATH} does not contain valid JSON.`)
+      this.logger.warn(`Invalid config.json file has been backed up to ${backupFile}.`)
       await rename(process.env.UIX_CONFIG_PATH, backupFile)
       await this.createDefaultConfig()
       restartRequired = true
@@ -828,7 +877,7 @@ export class HomebridgeServiceHelper {
     // If the port number potentially changed, we need to restart here when running the
     // Raspbian image so the nginx config will be updated
     if (restartRequired && this.action === 'run' && await this.isRaspbianImage()) {
-      this.logger('Restarting process after port number update.', 'info')
+      this.logger.log('Restarting process after port number update.')
       process.exit(1)
     }
   }
@@ -911,7 +960,7 @@ export class HomebridgeServiceHelper {
    * Generates a new random pin
    */
   private generatePin() {
-    let code: string | Array<any> = `${Math.floor(10000000 + Math.random() * 90000000)}`
+    let code: string | Array<any> = `${randomInt(10000000, 100000000)}`
     code = code.split('')
     code.splice(3, 0, '-')
     code.splice(6, 0, '-')
@@ -926,8 +975,8 @@ export class HomebridgeServiceHelper {
     const hexDigits = '0123456789ABCDEF'
     let username = '0E:'
     for (let i = 0; i < 5; i += 1) {
-      username += hexDigits.charAt(Math.round(Math.random() * 15))
-      username += hexDigits.charAt(Math.round(Math.random() * 15))
+      username += hexDigits.charAt(randomInt(0, 16))
+      username += hexDigits.charAt(randomInt(0, 16))
       if (i !== 4) {
         username += ':'
       }
@@ -939,7 +988,7 @@ export class HomebridgeServiceHelper {
    * Generate a random port for Homebridge
    */
   private async generatePort() {
-    const randomPort = () => Math.floor(Math.random() * (52000 - 51000 + 1) + 51000)
+    const randomPort = () => randomInt(51000, 52001)
 
     let port = randomPort()
     while (await tcpCheck(port)) {
@@ -949,28 +998,39 @@ export class HomebridgeServiceHelper {
     return port
   }
 
+  private avahiDaemonRunning: boolean | undefined
+
   /**
    * Test to see if the avahi-daemon service is running
    * @returns boolean true if the avahi-daemon service is running
    */
   private async isAvahiDaemonRunning(): Promise<boolean> {
+    if (this.avahiDaemonRunning !== undefined) {
+      return this.avahiDaemonRunning
+    }
     if (platform() !== 'linux') {
+      this.avahiDaemonRunning = false
       return false
     }
     if (!await pathExists('/etc/avahi/avahi-daemon.conf') || !await pathExists('/usr/bin/systemctl')) {
+      this.avahiDaemonRunning = false
       return false
     }
     try {
       if (await pathExists('/usr/lib/systemd/system/avahi.service')) {
         execSync('systemctl is-active --quiet avahi 2> /dev/null')
+        this.avahiDaemonRunning = true
         return true
       } else if (await pathExists('/lib/systemd/system/avahi-daemon.service')) {
         execSync('systemctl is-active --quiet avahi-daemon 2> /dev/null')
+        this.avahiDaemonRunning = true
         return true
       } else {
+        this.avahiDaemonRunning = false
         return false
       }
     } catch (e) {
+      this.avahiDaemonRunning = false
       return false
     }
   }
@@ -1011,7 +1071,7 @@ export class HomebridgeServiceHelper {
       }
 
       // Kill the stale Homebridge process
-      this.logger(`Found stale Homebridge process running on port: ${currentConfig.bridge.port}, with PID: ${pid}, killing...`)
+      this.logger.log(`Found stale Homebridge process running on port: ${currentConfig.bridge.port}, with PID: ${pid}, killing...`)
       process.kill(pid, 'SIGKILL')
     } catch (e) {
       // Do nothing
@@ -1023,7 +1083,7 @@ export class HomebridgeServiceHelper {
    */
   private async tailLogs() {
     if (!existsSync(this.logPath)) {
-      this.logger(`Log file does not exist at expected location: ${this.logPath}.`, 'fail')
+      this.logger.error(`Log file does not exist at expected location: ${this.logPath}.`)
       process.exit(1)
     }
 
@@ -1056,7 +1116,7 @@ export class HomebridgeServiceHelper {
   private async viewLogs() {
     this.installer.viewLogs()
     if (!existsSync(this.logPath)) {
-      this.logger(`Log file does not exist at expected location: ${this.logPath}.`, 'fail')
+      this.logger.error(`Log file does not exist at expected location: ${this.logPath}.`)
       process.exit(1)
     }
 
@@ -1133,7 +1193,7 @@ export class HomebridgeServiceHelper {
         }
       }
     } catch (e) {
-      this.logger(`Failed to load startup options as ${e.message}.`)
+      this.logger.log(`Failed to load startup options as ${e.message}.`)
     }
   }
 
@@ -1159,7 +1219,7 @@ export class HomebridgeServiceHelper {
 
     // Check response is valid array
     if (!Array.isArray(versionList)) {
-      this.logger('Failed to check for Node.js updates.', 'fail')
+      this.logger.error('Failed to check for Node.js updates.')
       return { update: false }
     }
 
@@ -1169,24 +1229,24 @@ export class HomebridgeServiceHelper {
     if (requestedVersion) {
       const wantedVersion = versionList.find(x => x.version.startsWith(`v${requestedVersion}`))
       if (wantedVersion) {
-        // Check the requested version is greater than v20.19.0
-        if (!gte(wantedVersion.version, '20.19.0')) {
-          this.logger('Refusing to install Node.js version lower than v20.19.0.', 'fail')
+        // Check the requested version is greater than v22.12.0
+        if (!gte(wantedVersion.version, '22.12.0')) {
+          this.logger.error('Refusing to install Node.js version lower than v22.12.0.')
           return { update: false }
         }
-        this.logger(`Installing Node.js ${wantedVersion.version} over ${process.version}...`, 'info')
+        this.logger.log(`Installing Node.js ${wantedVersion.version} over ${process.version}...`)
         return this.installer.updateNodejs({
           target: wantedVersion.version,
           rebuild: wantedVersion.modules !== process.versions.modules,
         })
       } else {
-        this.logger(`v${requestedVersion} is not a valid Node.js version.`, 'info')
+        this.logger.log(`v${requestedVersion} is not a valid Node.js version.`)
         return { update: false }
       }
     }
 
     if (gt(currentLts.version, process.version)) {
-      this.logger(`Updating Node.js from ${process.version} to ${currentLts.version}...`, 'info')
+      this.logger.log(`Updating Node.js from ${process.version} to ${currentLts.version}...`)
       return this.installer.updateNodejs({
         target: currentLts.version,
         rebuild: currentLts.modules !== process.versions.modules,
@@ -1197,14 +1257,14 @@ export class HomebridgeServiceHelper {
     const latestVersion = versionList.filter(x => parse(x.version).major === currentMajor)[0]
 
     if (gt(latestVersion.version, process.version)) {
-      this.logger(`Updating Node.js from ${process.version} to ${latestVersion.version}...`, 'info')
+      this.logger.log(`Updating Node.js from ${process.version} to ${latestVersion.version}...`)
       return this.installer.updateNodejs({
         target: latestVersion.version,
         rebuild: latestVersion.modules !== process.versions.modules,
       })
     }
 
-    this.logger(`Node.js ${process.version} already up-to-date.`)
+    this.logger.log(`Node.js ${process.version} already up-to-date.`)
 
     return { update: false }
   }
@@ -1276,18 +1336,18 @@ export class HomebridgeServiceHelper {
    * Check the current status of the Homebridge UI by calling its API
    */
   private async checkStatus() {
-    this.logger(`Testing hb-service is running on port ${this.uiPort}...`)
+    this.logger.log(`Testing hb-service is running on port ${this.uiPort}...`)
 
     try {
       const res = await axios.get(`http://localhost:${this.uiPort}/api`)
       if (res.data === 'Hello World!') {
-        this.logger('Homebridge UI running.', 'succeed')
+        this.logger.success('Homebridge UI running.')
       } else {
-        this.logger('Unexpected response.', 'fail')
+        this.logger.error('Unexpected response.')
         process.exit(1)
       }
     } catch (e) {
-      this.logger('Homebridge UI not running.', 'fail')
+      this.logger.error('Homebridge UI not running.')
       process.exit(1)
     }
   }
@@ -1300,7 +1360,7 @@ export class HomebridgeServiceHelper {
     const m = RE_SCOPED.exec(input) || RE_NON_SCOPED.exec(input)
 
     if (!m) {
-      this.logger('Invalid plugin name.', 'fail')
+      this.logger.error('Invalid plugin name.')
       process.exit(1)
     }
 
@@ -1316,12 +1376,12 @@ export class HomebridgeServiceHelper {
    */
   private async npmPluginManagement(args: any[]) {
     if (!this.enableHbServicePluginManagement) {
-      this.logger('Plugin management is not supported on your platform using hb-service.', 'fail')
+      this.logger.error('Plugin management is not supported on your platform using hb-service.')
       process.exit(1)
     }
 
     if (args.length === 1) {
-      this.logger('Plugin name required.', 'fail')
+      this.logger.error('Plugin name required.')
       process.exit(1)
     }
 
@@ -1329,37 +1389,47 @@ export class HomebridgeServiceHelper {
     const target = this.parseNpmPackageString(args.at(-1))
 
     if (!target.name) {
-      this.logger('Invalid plugin name.', 'fail')
+      this.logger.error('Invalid plugin name.')
       process.exit(1)
     }
 
     if (!RE_PLUGIN_NAME.test(target.name)) {
-      this.logger('Invalid plugin name.', 'fail')
+      this.logger.error('Invalid plugin name.')
+      process.exit(1)
+    }
+
+    // target.name is regex-validated upstream; target.version isn't —
+    // the parser captures anything up to the next slash, so a string
+    // like "1.0.0; rm -rf /" would otherwise reach the spawn unchecked.
+    // Limit to semver-shaped strings and dist tags (alphanumerics,
+    // dots, dashes, semver operators) before going near a spawn.
+    const RE_NPM_VERSION_OR_TAG = /^[\w.\-^~>=<*|+]+$/
+    if (!RE_NPM_VERSION_OR_TAG.test(target.version)) {
+      this.logger.error(`Invalid plugin version "${target.version}".`)
       process.exit(1)
     }
 
     const cwd = dirname(process.env.UIX_CUSTOM_PLUGIN_PATH)
 
     if (!await pathExists(cwd)) {
-      this.logger(`Path does not exist: ${cwd}.`, 'fail')
+      this.logger.error(`Path does not exist: ${cwd}.`)
     }
 
-    let cmd: string = `npm --prefix "${cwd}" ${action} ${target.name}`
+    const npmArgs = ['--prefix', cwd, action, action === 'add' ? `${target.name}@${target.version}` : target.name]
 
-    if (action === 'add') {
-      cmd += `@${target.version}`
-    }
-
-    this.logger(`CMD: ${cmd}`, 'info')
+    this.logger.log(`CMD: npm ${npmArgs.join(' ')}`)
 
     try {
-      execSync(cmd, {
+      // execFileSync (argv form, no shell) keeps target.name and
+      // target.version out of any shell parser even if the validation
+      // regexes ever loosen.
+      execFileSync('npm', npmArgs, {
         cwd,
         stdio: 'inherit',
       })
-      this.logger(`Installed ${target.name}@${target.version}.`, 'succeed')
+      this.logger.success(`Installed ${target.name}@${target.version}.`)
     } catch (e) {
-      this.logger(`Plugin installation failed as ${e.message}.`, 'fail')
+      this.logger.error(`Plugin installation failed as ${e.message}.`)
     }
   }
 }

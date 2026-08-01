@@ -22,6 +22,7 @@ import { ApiBearerAuth, ApiBody, ApiConsumes, ApiOperation, ApiParam, ApiQuery, 
 import { AdminGuard } from '../../core/auth/guards/admin.guard.js'
 import { Logger } from '../../core/logger/logger.service.js'
 import { ChildBridgesService } from '../child-bridges/child-bridges.service.js'
+import { PortRangeDto } from '../config-editor/config-editor.dto.js'
 import { HomebridgeMdnsSettingDto, HomebridgeNetworkInterfacesDto } from './server.dto.js'
 import { ServerService } from './server.service.js'
 
@@ -36,6 +37,7 @@ export class ServerController {
     @Inject(Logger) private readonly logger: Logger,
   ) {}
 
+  @UseGuards(AdminGuard)
   @Put('/restart')
   @ApiOperation({ summary: 'Restart the Homebridge instance.' })
   restartServer() {
@@ -69,6 +71,7 @@ export class ServerController {
     return this.childBridgesService.startChildBridge(deviceId)
   }
 
+  @UseGuards(AdminGuard)
   @Get('/pairing')
   @ApiOperation({ summary: 'Get the Homebridge <> HomeKit pairing information and status.' })
   getBridgePairingInformation() {
@@ -156,6 +159,16 @@ export class ServerController {
   @Get('/pairings')
   getDevicePairings() {
     return this.serverService.getDevicePairings()
+  }
+
+  @UseGuards(AdminGuard)
+  @ApiOperation({
+    summary: 'Bundled accessory + pairing snapshot used by accessory-management modals.',
+    description: 'Aggregator that returns cached HAP accessories, cached Matter accessories, and HAP pairings in a single payload — replaces the two-to-three separate fetches that accessory removal / reset modals used to issue on open.',
+  })
+  @Get('/accessory-overview')
+  getAccessoryOverview() {
+    return this.serverService.getAccessoryOverview()
   }
 
   @UseGuards(AdminGuard)
@@ -309,8 +322,7 @@ export class ServerController {
   @UseGuards(AdminGuard)
   @Put('/ports')
   @ApiOperation({ summary: 'Update the usable ports for Homebridge.' })
-  @ApiBody({ description: 'Object with start and end properties.', type: 'json', isArray: false })
-  setUsablePorts(@Body() body) {
+  setUsablePorts(@Body() body: PortRangeDto) {
     return this.serverService.setUsablePorts(body)
   }
 

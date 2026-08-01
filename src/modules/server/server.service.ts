@@ -6,9 +6,9 @@ import type { NetworkOverviewEntry, StoredMatterAccessory } from '../../core/mat
 
 import { Buffer } from 'node:buffer'
 import { exec, spawn } from 'node:child_process'
-import { createPrivateKey, createPublicKey, X509Certificate } from 'node:crypto'
+import { createPublicKey, X509Certificate } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
-import { readdir, unlink } from 'node:fs/promises'
+import { readdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import { basename, extname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { pipeline, Readable } from 'node:stream'
@@ -24,12 +24,13 @@ import {
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common'
-import { pathExists, readJson, remove, writeJson } from 'fs-extra/esm'
+import { ensureDir, pathExists, readJson, remove } from 'fs-extra/esm'
 import NodeCache from 'node-cache'
 import { networkInterfaces } from 'systeminformation'
 import { check as tcpCheck } from 'tcp-port-used'
 
 import { ConfigService } from '../../core/config/config.service.js'
+import { JsonFileStoreService } from '../../core/fs/json-file-store.service.js'
 import { HomebridgeIpcService } from '../../core/homebridge-ipc/homebridge-ipc.service.js'
 import { Logger } from '../../core/logger/logger.service.js'
 import {
@@ -40,10 +41,12 @@ import {
   RE_CHAR_PAIRS,
   RE_COLON,
   RE_DEVICE_ID,
+  RE_EXTERNAL_ACCESSORIES_EXACT,
   RE_HEX_12,
   RE_HEX_ANY,
   RE_HYPHEN_GLOBAL,
   RE_PRIVATE_KEY,
+  RE_SAFE_RESTART_CMD,
   RE_VALID_NAME,
 } from '../../core/regex.constants.js'
 import { SslCertGeneratorService } from '../../core/ssl/ssl-cert-generator.service.js'
@@ -68,6 +71,7 @@ export class ServerService {
     @Inject(ConfigEditorService) private readonly configEditorService: ConfigEditorService,
     @Inject(AccessoriesService) private readonly accessoriesService: AccessoriesService,
     @Inject(HomebridgeIpcService) private readonly homebridgeIpcService: HomebridgeIpcService,
+    @Inject(JsonFileStoreService) private readonly jsonStore: JsonFileStoreService,
     @Inject(Logger) private readonly logger: Logger,
   ) {
     this.accessoryId = ServerService.macToHex(this.configService.homebridgeConfig.bridge.username)
@@ -238,7 +242,7 @@ export class ServerService {
    * Restart the server
    */
   public async restartServer() {
-    this.logger.log('Homebridge restart request received.')
+    this.logger.debug('Homebridge restart request received.')
 
     if (!await this.configService.uiRestartRequired() && !await this.nodeVersionChanged()) {
       this.logger.log('UI/Bridge settings have not changed - only restarting Homebridge process.')
@@ -251,17 +255,38 @@ export class ServerService {
     }
 
     setTimeout(() => {
-      if (this.configService.ui.restart) {
-        this.logger.log(`Executing restart command ${this.configService.ui.restart}.`)
-        exec(this.configService.ui.restart, (err) => {
+      const restartCmd = this.configService.ui.restart
+      if (!restartCmd) {
+        this.logger.debug('Sending SIGTERM to process...')
+        process.kill(process.pid, 'SIGTERM')
+        return
+      }
+      this.logger.log(`Executing restart command ${restartCmd}.`)
+      // Docker mode sets a multi-statement shell command in the loader
+      // (`killall ... ; sleep ... ; killall ... ; kill -9 $(pidof ...)`),
+      // which intentionally relies on shell semantics — that path stays
+      // on `exec`. User-supplied commands flow through the allowlist
+      // (RE_SAFE_RESTART_CMD), parsed to argv and run with
+      // `spawn({ shell: false })` so an admin who edits config.json
+      // can't inject arbitrary shell.
+      if (this.configService.runningInDocker) {
+        exec(restartCmd, (err) => {
           if (err) {
             this.logger.log('Restart command exited with an error, failed to restart Homebridge.')
           }
         })
-      } else {
-        this.logger.log('Sending SIGTERM to process...')
-        process.kill(process.pid, 'SIGTERM')
+        return
       }
+      if (!RE_SAFE_RESTART_CMD.test(restartCmd)) {
+        this.logger.error(`Refusing to run restart command — not on the allowlist: "${restartCmd}". Edit ui.restart to use a supported form (e.g. "sudo systemctl restart homebridge"). Falling back to SIGTERM.`)
+        process.kill(process.pid, 'SIGTERM')
+        return
+      }
+      const argv = restartCmd.split(/\s+/).filter(Boolean)
+      const child = spawn(argv[0], argv.slice(1), { stdio: 'ignore', shell: false })
+      child.on('error', () => {
+        this.logger.log('Restart command exited with an error, failed to restart Homebridge.')
+      })
     }, 500)
 
     return { ok: true, command: this.configService.ui.restart, restartingUI: true }
@@ -319,10 +344,11 @@ export class ServerService {
       .filter(x => x.match(RE_ACCESSORY_INFO_FILE))
 
     const configFile = await this.configEditorService.getConfigFile()
+    const externalAttribution = await this.getExternalAccessoryAttribution()
 
     // Get HAP devices
     const hapDevices = await Promise.all(devices.map(async (x) => {
-      return await this.getDevicePairingById(x.split('.')[1], configFile)
+      return await this.getDevicePairingById(x.split('.')[1], configFile, externalAttribution)
     }))
 
     // Get Matter external published accessories
@@ -330,6 +356,49 @@ export class ServerService {
 
     // Combine and sort by name
     return [...hapDevices, ...matterExternalDevices].sort((a, b) => a.name.localeCompare(b.name))
+  }
+
+  /**
+   * Read the externalAccessories index files written by the homebridge runtime so we can
+   * attribute each external HAP accessory to the plugin that published it (HAP-NodeJS
+   * AccessoryInfo files do not store plugin attribution). Older homebridge versions don't
+   * write these files, in which case this returns an empty map.
+   * @returns Map keyed by uppercase MAC username
+   * @private
+   */
+  private async getExternalAccessoryAttribution(): Promise<Map<string, { plugin: string, displayName?: string, category?: number, port?: number }>> {
+    const attribution = new Map<string, { plugin: string, displayName?: string, category?: number, port?: number }>()
+    const cachedAccessoriesDir = join(this.configService.storagePath, 'accessories')
+
+    if (!await pathExists(cachedAccessoriesDir)) {
+      return attribution
+    }
+
+    const externalFiles = (await readdir(cachedAccessoriesDir))
+      .filter(x => x.match(RE_EXTERNAL_ACCESSORIES_EXACT) || x === 'externalAccessories')
+
+    for (const file of externalFiles) {
+      try {
+        const entries = await readJson(join(cachedAccessoriesDir, file))
+        if (!Array.isArray(entries)) {
+          continue
+        }
+        for (const entry of entries) {
+          if (typeof entry?.username === 'string' && typeof entry?.plugin === 'string') {
+            attribution.set(entry.username.toUpperCase(), {
+              plugin: entry.plugin,
+              displayName: entry.displayName,
+              category: entry.category,
+              port: entry.port,
+            })
+          }
+        }
+      } catch (e) {
+        this.logger.warn(`Failed to read external accessory attribution file ${file}: ${e.message}`)
+      }
+    }
+
+    return attribution
   }
 
   /**
@@ -388,10 +457,14 @@ export class ServerService {
         // Read commissioning info if available
         const commissioningPath = join(matterPath, deviceId, 'commissioning.json')
         let commissioned = false
+        let qrCode: string | undefined
+        let manualPairingCode: string | undefined
         if (await pathExists(commissioningPath)) {
           try {
             const commissioningInfo = await readJson(commissioningPath)
             commissioned = commissioningInfo.commissioned || false
+            qrCode = typeof commissioningInfo.qrCode === 'string' ? commissioningInfo.qrCode : undefined
+            manualPairingCode = typeof commissioningInfo.manualPairingCode === 'string' ? commissioningInfo.manualPairingCode : undefined
           } catch (parseError) {
             this.logger.warn(`Malformed commissioning.json at ${commissioningPath}, removing corrupted file`)
             try {
@@ -410,8 +483,11 @@ export class ServerService {
           _category: 'other', // Matter external accessories don't have HAP categories
           _matter: true,
           _matterOnly: true, // Flag to indicate this is Matter-only
+          _isExternal: true,
           _isPaired: commissioned,
           _plugin: accessory.plugin, // Plugin identifier for filtering
+          _setupCode: qrCode, // Matter QR-code payload string (encodes the commissioning info)
+          pincode: manualPairingCode, // Human-readable manual pairing code
           name: accessory.displayName || 'Matter External Accessory',
           displayName: accessory.displayName || 'Matter External Accessory',
           manufacturer: accessory.manufacturer || 'Unknown',
@@ -433,8 +509,14 @@ export class ServerService {
    * Return a single device pairing
    * @param deviceId
    * @param configFile
+   * @param externalAttribution - optional pre-computed map of external accessory plugin
+   * attribution (use when calling in a loop to avoid re-reading the same files)
    */
-  public async getDevicePairingById(deviceId: string, configFile = null) {
+  public async getDevicePairingById(
+    deviceId: string,
+    configFile = null,
+    externalAttribution: Map<string, { plugin: string, displayName?: string, category?: number, port?: number }> | null = null,
+  ) {
     const persistPath = join(this.configService.storagePath, 'persist')
 
     let device: any
@@ -446,6 +528,10 @@ export class ServerService {
 
     if (!configFile) {
       configFile = await this.configEditorService.getConfigFile()
+    }
+
+    if (!externalAttribution) {
+      externalAttribution = await this.getExternalAccessoryAttribution()
     }
 
     const username = ServerService.hexToMac(deviceId)
@@ -467,6 +553,17 @@ export class ServerService {
     device._setupCode = this.generateSetupCode(device)
     device._couldBeStale = !device._main && device._category === 'bridge' && !pluginBlock
     device._matter = !!(pluginBlock?._bridge?.matter)
+
+    const externalMeta = externalAttribution.get(username.toUpperCase())
+    if (externalMeta && !isMain) {
+      device._plugin = externalMeta.plugin
+      device._isExternal = true
+      if (typeof externalMeta.port === 'number') {
+        device._port = externalMeta.port
+      }
+      // An attributed external is by definition not a stale orphan
+      device._couldBeStale = false
+    }
 
     // Validate that Matter should not be on accessory-based plugins
     if (device._matter && pluginBlock && 'accessory' in pluginBlock) {
@@ -634,6 +731,20 @@ export class ServerService {
   }
 
   /**
+   * Aggregated snapshot used by accessory-management modals — bundles
+   * cached HAP accessories, cached Matter accessories, and HAP pairings
+   * into a single response so modal opens are a single round-trip.
+   */
+  public async getAccessoryOverview() {
+    const [hapAccessories, matterAccessories, pairings] = await Promise.all([
+      this.getCachedAccessories(),
+      this.getMatterAccessories(),
+      this.getDevicePairings(),
+    ])
+    return { hapAccessories, matterAccessories, pairings }
+  }
+
+  /**
    * Returns all cached accessories
    */
   public async getCachedAccessories() {
@@ -661,6 +772,10 @@ export class ServerService {
   public async deleteCachedAccessory(uuid: string, cacheFile: string) {
     cacheFile = basename(cacheFile || 'cachedAccessories')
 
+    if (cacheFile !== 'cachedAccessories' && !RE_CACHED_ACCESSORIES_EXACT.test(cacheFile)) {
+      throw new BadRequestException('Invalid cache file name.')
+    }
+
     const cachedAccessoriesPath = resolve(this.configService.storagePath, 'accessories', cacheFile)
 
     this.logger.warn(`Shutting down Homebridge before removing cached accessory ${uuid}...`)
@@ -668,14 +783,24 @@ export class ServerService {
     // Wait for homebridge to stop.
     await this.homebridgeIpcService.restartAndWaitForClose()
 
-    const cachedAccessories = await readJson(cachedAccessoriesPath) as Array<any>
-    const accessoryIndex = cachedAccessories.findIndex(x => x.UUID === uuid)
+    let found = false
+    await this.jsonStore.mutate<Array<any>>(cachedAccessoriesPath, (current) => {
+      if (current === null) {
+        // A missing cache file is treated as not-found (matching
+        // readJson()'s ENOENT exit path), not auto-created — also
+        // keeps the path-traversal-blocked-via-basename test happy.
+        throw new NotFoundException()
+      }
+      const accessoryIndex = current.findIndex(x => x.UUID === uuid)
+      if (accessoryIndex > -1) {
+        current.splice(accessoryIndex, 1)
+        found = true
+        this.logger.warn(`Removed cached accessory with UUID ${uuid} from file ${cacheFile}.`)
+      }
+      return current
+    })
 
-    if (accessoryIndex > -1) {
-      cachedAccessories.splice(accessoryIndex, 1)
-      await writeJson(cachedAccessoriesPath, cachedAccessories)
-      this.logger.warn(`Removed cached accessory with UUID ${uuid} from file ${cacheFile}.`)
-    } else {
+    if (!found) {
       this.logger.error(`Cannot find cached accessory with UUID ${uuid} from file ${cacheFile}.`)
       throw new NotFoundException()
     }
@@ -697,6 +822,9 @@ export class ServerService {
     // Group accessories by cacheFile
     for (const { cacheFile, uuid } of accessories) {
       const accessoryCacheFile = basename(cacheFile || 'cachedAccessories')
+      if (accessoryCacheFile !== 'cachedAccessories' && !RE_CACHED_ACCESSORIES_EXACT.test(accessoryCacheFile)) {
+        throw new BadRequestException(`Invalid cache file name: ${accessoryCacheFile}.`)
+      }
       if (!accessoriesByCacheFile.has(accessoryCacheFile)) {
         accessoriesByCacheFile.set(accessoryCacheFile, [])
       }
@@ -706,21 +834,30 @@ export class ServerService {
     // Process each group of accessories
     for (const [cacheFile, accessories] of accessoriesByCacheFile.entries()) {
       const cachedAccessoriesPath = resolve(this.configService.storagePath, 'accessories', cacheFile)
-      const cachedAccessories = await readJson(cachedAccessoriesPath) as Array<any>
-      for (const { uuid } of accessories) {
-        try {
-          const accessoryIndex = cachedAccessories.findIndex(x => x.UUID === uuid)
-          if (accessoryIndex > -1) {
-            cachedAccessories.splice(accessoryIndex, 1)
-            this.logger.warn(`Removed cached accessory with UUID ${uuid} from file ${cacheFile}.`)
-          } else {
-            this.logger.error(`Cannot find cached accessory with UUID ${uuid} from file ${cacheFile}.`)
-          }
-        } catch (e) {
-          this.logger.error(`Failed to remove cached accessory with UUID ${uuid} from file ${cacheFile} as ${e.message}.`)
+      await this.jsonStore.mutate<Array<any>>(cachedAccessoriesPath, (current) => {
+        if (current === null) {
+          // Don't auto-create a fresh cache file just because a caller
+          // pointed at a path that doesn't exist (e.g. an attempted
+          // path-traversal that basename() flattened to an unrelated
+          // name). Skip this cacheFile and let other groups proceed.
+          this.logger.error(`Cached accessories file not found: ${cacheFile}.`)
+          throw new NotFoundException(`Cache file ${cacheFile} not found.`)
         }
-      }
-      await writeJson(cachedAccessoriesPath, cachedAccessories)
+        for (const { uuid } of accessories) {
+          try {
+            const accessoryIndex = current.findIndex(x => x.UUID === uuid)
+            if (accessoryIndex > -1) {
+              current.splice(accessoryIndex, 1)
+              this.logger.warn(`Removed cached accessory with UUID ${uuid} from file ${cacheFile}.`)
+            } else {
+              this.logger.error(`Cannot find cached accessory with UUID ${uuid} from file ${cacheFile}.`)
+            }
+          } catch (e) {
+            this.logger.error(`Failed to remove cached accessory with UUID ${uuid} from file ${cacheFile} as ${e.message}.`)
+          }
+        }
+        return current
+      })
     }
 
     return { ok: true }
@@ -820,6 +957,12 @@ export class ServerService {
    * @returns Success status object
    */
   public async deleteMatterAccessory(deviceId: string, uuid: string): Promise<{ ok: boolean }> {
+    // Matter device IDs are always 12 hex chars; reject anything else so a
+    // request-supplied value can't traverse out of the matter storage dir.
+    if (!RE_HEX_12.test(deviceId)) {
+      throw new BadRequestException('Invalid device ID.')
+    }
+
     const matterAccessoriesPath = join(this.configService.storagePath, 'matter', deviceId, 'accessories.json')
 
     if (!await pathExists(matterAccessoriesPath)) {
@@ -832,14 +975,19 @@ export class ServerService {
     // Wait for homebridge to stop
     await this.homebridgeIpcService.restartAndWaitForClose()
 
-    const matterAccessories = await readJson(matterAccessoriesPath) as StoredMatterAccessory[]
-    const accessoryIndex = matterAccessories.findIndex(x => x.uuid === uuid)
+    let found = false
+    await this.jsonStore.mutate<StoredMatterAccessory[]>(matterAccessoriesPath, (current) => {
+      const matterAccessories = current ?? []
+      const accessoryIndex = matterAccessories.findIndex(x => x.uuid === uuid)
+      if (accessoryIndex > -1) {
+        matterAccessories.splice(accessoryIndex, 1)
+        found = true
+        this.logger.warn(`Removed Matter accessory with UUID ${uuid} from bridge ${deviceId}.`)
+      }
+      return matterAccessories
+    }, { spaces: 2 })
 
-    if (accessoryIndex > -1) {
-      matterAccessories.splice(accessoryIndex, 1)
-      await writeJson(matterAccessoriesPath, matterAccessories, { spaces: 2 })
-      this.logger.warn(`Removed Matter accessory with UUID ${uuid} from bridge ${deviceId}.`)
-    } else {
+    if (!found) {
       this.logger.error(`Cannot find Matter accessory with UUID ${uuid} in bridge ${deviceId}.`)
       throw new NotFoundException()
     }
@@ -853,6 +1001,13 @@ export class ServerService {
    * @returns Success status object
    */
   public async deleteMatterAccessories(accessories: { deviceId: string, uuid: string }[]): Promise<{ ok: boolean }> {
+    // Matter device IDs are always 12 hex chars; reject anything else (before
+    // restarting Homebridge) so a request-supplied value can't traverse out of
+    // the matter storage dir.
+    if (accessories.some(({ deviceId }) => !RE_HEX_12.test(deviceId))) {
+      throw new BadRequestException('Invalid device ID.')
+    }
+
     this.logger.warn(`Shutting down Homebridge before removing Matter accessories ${accessories.map(x => x.uuid).join(', ')}.`)
 
     // Wait for homebridge to stop
@@ -878,23 +1033,23 @@ export class ServerService {
           continue
         }
 
-        const matterAccessories = await readJson(matterAccessoriesPath) as StoredMatterAccessory[]
-
-        for (const { uuid } of bridgeAccessories) {
-          try {
-            const accessoryIndex = matterAccessories.findIndex(x => x.uuid === uuid)
-            if (accessoryIndex > -1) {
-              matterAccessories.splice(accessoryIndex, 1)
-              this.logger.warn(`Removed Matter accessory with UUID ${uuid} from bridge ${deviceId}.`)
-            } else {
-              this.logger.error(`Cannot find Matter accessory with UUID ${uuid} in bridge ${deviceId}.`)
+        await this.jsonStore.mutate<StoredMatterAccessory[]>(matterAccessoriesPath, (current) => {
+          const matterAccessories = current ?? []
+          for (const { uuid } of bridgeAccessories) {
+            try {
+              const accessoryIndex = matterAccessories.findIndex(x => x.uuid === uuid)
+              if (accessoryIndex > -1) {
+                matterAccessories.splice(accessoryIndex, 1)
+                this.logger.warn(`Removed Matter accessory with UUID ${uuid} from bridge ${deviceId}.`)
+              } else {
+                this.logger.error(`Cannot find Matter accessory with UUID ${uuid} in bridge ${deviceId}.`)
+              }
+            } catch (e) {
+              this.logger.error(`Failed to remove Matter accessory with UUID ${uuid} from bridge ${deviceId} as ${e.message}.`)
             }
-          } catch (e) {
-            this.logger.error(`Failed to remove Matter accessory with UUID ${uuid} from bridge ${deviceId} as ${e.message}.`)
           }
-        }
-
-        await writeJson(matterAccessoriesPath, matterAccessories, { spaces: 2 })
+          return matterAccessories
+        }, { spaces: 2 })
       } catch (e) {
         this.logger.error(`Failed to process Matter accessories for bridge ${deviceId} as ${e.message}.`)
       }
@@ -1443,8 +1598,9 @@ export class ServerService {
    * Upload a PEM key+cert pair, validate they match, save to storage, and update config
    */
   public async uploadSslKeyCert(req: any): Promise<{ ok: boolean, type: 'keycert', keyPath: string, certPath: string, details?: string }> {
-    // Accept both specific field names (key, cert) and a generic 'files' array; detect content by PEM headers
-    const parts = req.parts ? req.parts() : null
+    // Accept both specific field names (key, cert) and a generic 'files' array; detect content by PEM headers.
+    // Override the global `files: 1` multipart limit since this endpoint legitimately receives a key + cert pair (#2789).
+    const parts = req.parts ? req.parts({ limits: { files: 2 } }) : null
     const files: Array<{ fieldname: string, filename: string, mimetype: string, file: Readable, truncated?: boolean }> = []
 
     if (parts) {
@@ -1485,15 +1641,25 @@ export class ServerService {
       }
       const buf = await readStreamToBuffer(f.file as unknown as Readable)
       const text = buf.toString('utf8')
-      if (RE_PRIVATE_KEY.test(text)) {
+
+      // A single PEM may contain both a key and a cert (combined bundle); test each independently
+      // rather than as if/else, so one upload can populate both slots if needed
+      const hasKey = RE_PRIVATE_KEY.test(text)
+      const hasCert = RE_CERTIFICATE.test(text)
+      if (hasKey && !keyPem) {
         keyPem = buf
-      } else if (RE_CERTIFICATE.test(text)) {
-        // Some uploads may contain a full chain; we’ll accept as cert bundle
+      }
+      if (hasCert && !certPem) {
         certPem = buf
-      } else if (f.fieldname === 'key') {
-        keyPem = buf
-      } else if (f.fieldname === 'cert') {
-        certPem = buf
+      }
+
+      // Fall back to fieldname only when neither PEM marker is present (e.g. DER uploads).
+      if (!hasKey && !hasCert) {
+        if (f.fieldname === 'key' && !keyPem) {
+          keyPem = buf
+        } else if (f.fieldname === 'cert' && !certPem) {
+          certPem = buf
+        }
       }
     }
 
@@ -1505,8 +1671,7 @@ export class ServerService {
     try {
       const x509 = new X509Certificate(certPem)
       const certPub = x509.publicKey.export({ type: 'spki', format: 'der' }) as Buffer
-      const priv = createPrivateKey({ key: keyPem })
-      const pubFromPriv = createPublicKey(priv).export({ type: 'spki', format: 'der' }) as Buffer
+      const pubFromPriv = createPublicKey(keyPem).export({ type: 'spki', format: 'der' }) as Buffer
       if (!certPub.equals(pubFromPriv)) {
         throw new BadRequestException('The private key does not match the certificate public key.')
       }
@@ -1525,7 +1690,6 @@ export class ServerService {
     const keyPath = join(sslDir, 'ui-ssl.key')
     const certPath = join(sslDir, 'ui-ssl.crt')
 
-    const { ensureDir, writeFile } = await import('fs-extra')
     await ensureDir(sslDir)
 
     // If existing files exist at these paths, overwrite them
@@ -1543,6 +1707,7 @@ export class ServerService {
     }
     uiConfigBlock.ssl.key = keyPath
     uiConfigBlock.ssl.cert = certPath
+
     // Clear pfx settings and selfSigned
     delete uiConfigBlock.ssl.pfx
     delete uiConfigBlock.ssl.passphrase
@@ -1612,7 +1777,6 @@ export class ServerService {
     // Save to storage
     const sslDir = join(this.configService.storagePath, 'ssl-certs')
     const pfxPath = join(sslDir, 'ui-ssl.pfx')
-    const { ensureDir, writeFile } = await import('fs-extra')
     await ensureDir(sslDir)
     await writeFile(pfxPath, pfxBuffer)
 
@@ -1627,6 +1791,7 @@ export class ServerService {
     }
     uiConfigBlock.ssl.pfx = pfxPath
     uiConfigBlock.ssl.passphrase = passphrase || ''
+
     // Clear other ssl modes
     delete uiConfigBlock.ssl.key
     delete uiConfigBlock.ssl.cert
@@ -1660,13 +1825,11 @@ export class ServerService {
 
     try {
       if (ssl.key && ssl.cert) {
-        const { readFile } = await import('fs-extra')
         const keyPem = await readFile(ssl.key)
         const certPem = await readFile(ssl.cert)
         const x509 = new X509Certificate(certPem)
         const certPub = x509.publicKey.export({ type: 'spki', format: 'der' }) as Buffer
-        const priv = createPrivateKey({ key: keyPem })
-        const pubFromPriv = createPublicKey(priv).export({ type: 'spki', format: 'der' }) as Buffer
+        const pubFromPriv = createPublicKey(keyPem).export({ type: 'spki', format: 'der' }) as Buffer
         if (!certPub.equals(pubFromPriv)) {
           return { ok: true, valid: false, type: 'keycert', details: 'Private key does not match certificate.' }
         }
@@ -1675,7 +1838,6 @@ export class ServerService {
       }
 
       if (ssl.pfx) {
-        const { readFile } = await import('fs-extra')
         const pfx = await readFile(ssl.pfx)
         createSecureContext({ pfx, passphrase: ssl.passphrase })
         return { ok: true, valid: true, type: 'pfx', details: 'PFX file and passphrase are valid.' }

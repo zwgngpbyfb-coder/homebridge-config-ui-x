@@ -16,6 +16,7 @@ export interface Plugin {
   globalInstall: boolean
   hasChildBridges: boolean
   hasChildBridgesUnpaired: boolean
+  hasExternalAccessories: boolean
   icon?: string
   installPath: string
   installedVersion: string
@@ -30,6 +31,7 @@ export interface Plugin {
     homepage?: string
     bugs?: string
   }
+  multipleInstances?: boolean
   name: string
   newHbScope?: {
     from: string
@@ -48,6 +50,10 @@ export interface Plugin {
   updateTag: null | string
   verifiedPlugin: boolean
   verifiedPlusPlugin: boolean
+  // Present when the plugin came from GET /plugins?include=config (admin
+  // only). Holds the plugin's saved config.json blocks; the plugins page
+  // reads it instead of fetching per-plugin via /config-editor/plugin/:name.
+  config?: any[]
 }
 
 export interface ChildBridge {
@@ -62,8 +68,17 @@ export interface ChildBridge {
   setupUri: string
   status: string
   username: string
+  /**
+   * HAP config. Older Homebridge sends a boolean; >= 2.0.3-beta.26 sends the
+   * nested object form. Both shapes are typed so the UI can read either;
+   * feature flags determine which nested properties are available.
+   */
+  hap?: boolean | { enabled?: boolean, externalsOnly?: boolean, disableIdentifyingMaterial?: boolean }
   matterConfig?: {
     port?: number
+    enabled?: boolean
+    /** When true, Matter bridge node is suppressed but external Matter accessories may still publish. */
+    externalsOnly?: boolean
   }
   matterIdentifier?: string
   matterSerialNumber?: string
@@ -92,6 +107,17 @@ export interface PluginConfigBlock {
   config: Record<string, any>
   name: string
   __uuid__: string
+}
+
+export interface PluginEditorContext {
+  pluginName: string
+  alias: {
+    pluginAlias: string | null
+    pluginType: 'platform' | 'accessory' | null
+  }
+  configSchema: any | null
+  config: any[]
+  childBridges: ChildBridge[]
 }
 
 export interface VersionData {

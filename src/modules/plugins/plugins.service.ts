@@ -35,7 +35,6 @@ import { BadRequestException, Inject, Injectable, InternalServerErrorException, 
 import axios from 'axios'
 import { cyan, green, red, yellow } from 'bash-color'
 import { createFile, ensureDir, pathExists, pathExistsSync, readJson, remove } from 'fs-extra/esm'
-import _ from 'lodash'
 import NodeCache from 'node-cache'
 import pLimit from 'p-limit'
 import { firstValueFrom } from 'rxjs'
@@ -60,8 +59,6 @@ import {
 import { ChildBridgesService } from '../child-bridges/child-bridges.service.js'
 import { HomebridgeUpdateActionDto, PluginActionDto } from './plugins.dto.js'
 
-const { orderBy, uniq } = _
-
 // Create a require function for ESM compatibility
 const require = createRequire(import.meta.url)
 const module = require('node:module')
@@ -69,6 +66,7 @@ const module = require('node:module')
 @Injectable()
 export class PluginsService {
   private _npm: Array<string> | undefined
+  private npmMajorVersion: number | null = null
   private _paths: Array<string> | undefined
 
   /**
@@ -126,6 +124,14 @@ export class PluginsService {
   // Cache for installed plugins to avoid redundant file system operations
   private installedPluginsCache = new NodeCache({ stdTTL: 60 })
 
+  // Set while runNpmCommand is mid-flight so concurrent reads (notably
+  // /auth/settings) can skip the synchronous filesystem walk that would
+  // otherwise re-cache a mid-install snapshot.
+  private pluginManagementInProgress = 0
+  public get isPluginManagementInProgress(): boolean {
+    return this.pluginManagementInProgress > 0
+  }
+
   /**
    * Define the alias / type some plugins without a schema where the extract method does not work
    */
@@ -178,6 +184,16 @@ export class PluginsService {
       .replace(RE_HYPHEN_GLOBAL, ' ')
       .replace(RE_WORD_SEQUENCE, (txt: string) => txt.charAt(0).toUpperCase() + txt.substring(1).toLowerCase())
     return plugin
+  }
+
+  /**
+   * Return the installed-plugins list only if it is already cached, without
+   * triggering the filesystem walk on a miss. Hot-path callers on the
+   * bootstrap/login critical path (e.g. `GET /auth/settings`) use this so a
+   * cold cache never blocks the response on a full scan.
+   */
+  public getCachedInstalledPlugins(): HomebridgePlugin[] | undefined {
+    return this.installedPluginsCache.get<HomebridgePlugin[]>('installed-plugins')
   }
 
   /**
@@ -462,7 +478,19 @@ export class PluginsService {
     }
 
     const orderPlugins = (arr: HomebridgePlugin[]) =>
-      orderBy(arr, ['verifiedPlusPlugin', 'verifiedPlugin', 'lastUpdated'], ['desc', 'desc', 'desc'])
+      [...arr].sort((a, b) => {
+        const aPlus = a.verifiedPlusPlugin ? 1 : 0
+        const bPlus = b.verifiedPlusPlugin ? 1 : 0
+        if (aPlus !== bPlus) {
+          return bPlus - aPlus
+        }
+        const aVerified = a.verifiedPlugin ? 1 : 0
+        const bVerified = b.verifiedPlugin ? 1 : 0
+        if (aVerified !== bVerified) {
+          return bVerified - aVerified
+        }
+        return (b.lastUpdated ?? '').localeCompare(a.lastUpdated ?? '')
+      })
 
     // Separate scoped plugins so they always appear first
     const allResults = [
@@ -637,6 +665,15 @@ export class PluginsService {
     installOptions.push('--omit=dev')
     const npmPluginLabel = `${pluginAction.name}@${pluginAction.version}`
 
+    // npm >= 12 blocks dependency lifecycle scripts unless allowlisted (#2909).
+    // Honour the plugin's declared `allowScripts` (plus the plugin itself) so
+    // installs behave as before the policy change, and say so in the log.
+    const allowedScripts = await this.getAllowedInstallScripts(pluginAction.name, pluginAction.version)
+    if (allowedScripts.length) {
+      installOptions.push(`--allow-scripts=${allowedScripts.join(',')}`)
+      client.emit('stdout', yellow(`Allowing install scripts for: ${allowedScripts.join(', ')}.\r\n\r\n`))
+    }
+
     // Clean up the npm cache before any installation
     await this.cleanNpmCache()
 
@@ -772,9 +809,21 @@ export class PluginsService {
       throw new Error('Unable To Find Homebridge Installation.')
     }
 
-    const homebridgeModule = homebridgeInstalls[0]
+    let homebridgeModule = homebridgeInstalls[0]
+
+    // When more than one install exists, prefer the one hb-service reported it
+    // actually launched — otherwise the UI reports (and updates) a copy that is
+    // not running, while the stale copy keeps starting (#2897)
+    if (homebridgeInstalls.length > 1) {
+      const runningModule = await this.findRunningHomebridgeInstall(homebridgeInstalls)
+      if (runningModule) {
+        homebridgeModule = runningModule
+      }
+    }
+
     const pkgJson: IPackageJson = await readJson(join(homebridgeModule.installPath, 'package.json'))
     const homebridge = await this.parsePackageJson(pkgJson, homebridgeModule.path)
+    homebridge.multipleInstances = homebridgeInstalls.length > 1
 
     if (!homebridge.latestVersion) {
       return homebridge
@@ -815,6 +864,35 @@ export class PluginsService {
     this.configService.homebridgeVersion = homebridge.installedVersion
 
     return homebridge
+  }
+
+  /**
+   * Out of several Homebridge installs, find the one whose module path matches
+   * what hb-service reported it launched (sent over IPC at startup). Compared
+   * via realpath since these installs are commonly reached through symlinks.
+   * Returns null when not running under hb-service or when nothing matches.
+   */
+  private async findRunningHomebridgeInstall(installs: Array<{ name: string, path: string, installPath: string }>) {
+    if (!this.configService.runningHomebridgeModulePath) {
+      return null
+    }
+
+    try {
+      const runningPath = await realpath(this.configService.runningHomebridgeModulePath)
+      for (const install of installs) {
+        try {
+          if (await realpath(install.installPath) === runningPath) {
+            return install
+          }
+        } catch (e) {
+          this.logger.debug(`Failed to resolve Homebridge install path ${install.installPath} as ${e.message}.`)
+        }
+      }
+    } catch (e) {
+      this.logger.debug(`Failed to resolve running Homebridge module path as ${e.message}.`)
+    }
+
+    return null
   }
 
   /**
@@ -1260,13 +1338,22 @@ export class PluginsService {
     // check to see if this plugin implements dynamic schemas
     if (configSchema.dynamicSchemaVersion) {
       const dynamicSchemaPath = resolve(this.configService.storagePath, `.${pluginName}-v${configSchema.dynamicSchemaVersion}.schema.json`)
-      this.logger.log(`[${pluginName}] dynamic schema path: ${dynamicSchemaPath}.`)
-      if (existsSync(dynamicSchemaPath)) {
-        try {
-          configSchema = await readJson(dynamicSchemaPath)
-          this.logger.log(`[${pluginName}] dynamic schema loaded from ${dynamicSchemaPath}.`)
-        } catch (e) {
-          this.logger.error(`[${pluginName}] failed to load dynamic schema from ${dynamicSchemaPath} as ${e.message}.`)
+      // `dynamicSchemaVersion` is plugin-controlled; resolve() folds any
+      // `../` segments before we hit `readJson`. Without this guard a
+      // crafted version string could escape `storagePath` and surface
+      // any JSON-parseable file on the host through the schema endpoint.
+      const storageBoundary = this.configService.storagePath + sep
+      if (!dynamicSchemaPath.startsWith(storageBoundary)) {
+        this.logger.warn(`[${pluginName}] ignoring dynamic schema path ${dynamicSchemaPath} — outside storage directory.`)
+      } else {
+        this.logger.log(`[${pluginName}] dynamic schema path: ${dynamicSchemaPath}.`)
+        if (existsSync(dynamicSchemaPath)) {
+          try {
+            configSchema = await readJson(dynamicSchemaPath)
+            this.logger.log(`[${pluginName}] dynamic schema loaded from ${dynamicSchemaPath}.`)
+          } catch (e) {
+            this.logger.error(`[${pluginName}] failed to load dynamic schema from ${dynamicSchemaPath} as ${e.message}.`)
+          }
         }
       }
     }
@@ -1640,6 +1727,88 @@ export class PluginsService {
   }
 
   /**
+   * Aggregated payload used by plugin editor modals — collapses the
+   * historical four-call fan-out (alias + schema + config blocks + child
+   * bridges) into a single response.
+   */
+  public async getEditorContext(pluginName: string) {
+    const [alias, configSchema, config, allChildBridges] = await Promise.all([
+      this.getPluginAlias(pluginName),
+      this.getPluginConfigSchemaSafe(pluginName),
+      this.getConfigBlocksForPlugin(pluginName),
+      this.childBridgesService.getChildBridges(),
+    ])
+
+    return {
+      pluginName,
+      alias,
+      configSchema,
+      config,
+      childBridges: allChildBridges.filter(b => b.plugin === pluginName),
+    }
+  }
+
+  private async getPluginConfigSchemaSafe(pluginName: string) {
+    try {
+      return await this.getPluginConfigSchema(pluginName)
+    } catch (e) {
+      if (e instanceof NotFoundException) {
+        return null
+      }
+      throw e
+    }
+  }
+
+  private async getConfigBlocksForPlugin(pluginName: string): Promise<any[]> {
+    const alias = await this.getPluginAlias(pluginName)
+    if (!alias.pluginAlias) {
+      return []
+    }
+
+    const config: HomebridgeConfig = await readJson(this.configService.configPath)
+    return this.filterConfigBlocksForPlugin(config, pluginName, alias)
+  }
+
+  private filterConfigBlocksForPlugin(config: HomebridgeConfig, pluginName: string, alias: PluginAlias): any[] {
+    if (!alias.pluginAlias) {
+      return []
+    }
+    const arrayKey = alias.pluginType === 'accessory' ? 'accessories' : 'platforms'
+    const blocks = (config[arrayKey] ?? []) as any[]
+    return blocks.filter(block =>
+      block[alias.pluginType] === alias.pluginAlias
+      || block[alias.pluginType] === `${pluginName}.${alias.pluginAlias}`,
+    )
+  }
+
+  /**
+   * Like `getInstalledPlugins`, but attaches a `config` field to each
+   * plugin holding its saved config blocks from `config.json`. Reads the
+   * config file once and reuses cached alias lookups so this scales O(N)
+   * over installed plugins without N disk reads.
+   */
+  public async getInstalledPluginsWithConfig(): Promise<HomebridgePlugin[]> {
+    const plugins = await this.getInstalledPlugins()
+    let config: HomebridgeConfig
+    try {
+      config = await readJson(this.configService.configPath)
+    } catch (e) {
+      this.logger.error(`Failed to read config.json while attaching plugin config blocks: ${e.message}.`)
+      return plugins.map(plugin => ({ ...plugin, config: [] }))
+    }
+
+    return Promise.all(plugins.map(async (plugin) => {
+      try {
+        const alias = await this.getPluginAlias(plugin.name)
+        return { ...plugin, config: this.filterConfigBlocksForPlugin(config, plugin.name, alias) }
+      } catch (e) {
+        this.logger.error(`Failed to attach config blocks for plugin ${plugin.name}: ${e.message}.`)
+        return { ...plugin, config: [] }
+      }
+    }))
+  }
+
+  /**
    * Get the child bridge username(s) for a plugin if it's running in a child bridge
    * Returns an empty array if the plugin is not running in a child bridge
    * @param pluginName - The name of the plugin to check
@@ -1881,7 +2050,7 @@ export class PluginsService {
       paths = paths.filter(x => x !== join(process.env.UIX_BASE_PATH, 'node_modules'))
     }
     // Filter out duplicates and non-existent paths
-    return uniq(paths).filter((requiredPath) => {
+    return [...new Set(paths)].filter((requiredPath) => {
       return existsSync(requiredPath)
     })
   }
@@ -2064,6 +2233,72 @@ export class PluginsService {
   }
 
   /**
+   * Returns the major version of the npm binary, cached after the first call.
+   * Returns 0 when npm cannot be queried (the caller then skips version-gated
+   * flags rather than risking an unknown-flag hard error).
+   */
+  private getNpmMajorVersion(): number {
+    if (this.npmMajorVersion === null) {
+      try {
+        this.npmMajorVersion = Number.parseInt(execSync('npm --version', { timeout: 10000 }).toString().trim().split('.')[0], 10) || 0
+      } catch (error) {
+        this.logger.debug(`Could not determine npm version: ${error.message}`)
+        this.npmMajorVersion = 0
+      }
+    }
+    return this.npmMajorVersion
+  }
+
+  /**
+   * npm >= 12 refuses to run dependency lifecycle scripts unless they are
+   * explicitly allowlisted (#2909). Build the --allow-scripts list for a
+   * plugin install: the plugin itself plus any dependencies the plugin
+   * declares in its package.json `allowScripts` field (either an array of
+   * package names or an object map of name -> boolean).
+   *
+   * Returns an empty list when the running npm is older than 12 - passing the
+   * flag there would hard-error as an unknown option - or when the registry
+   * lookup fails entirely (the plugin's own name is still allowed in that
+   * case, as installing the plugin is taken as consent for its own script).
+   */
+  private async getAllowedInstallScripts(pluginName: string, pluginVersion: string): Promise<string[]> {
+    if (this.getNpmMajorVersion() < 12) {
+      return []
+    }
+
+    const allowed = new Set<string>([pluginName])
+
+    try {
+      // This fetch must NOT use the minimal-projection accept header
+      // (application/vnd.npm.install-v1+json) used elsewhere in this service:
+      // that projection strips the `allowScripts` field this lookup exists to read.
+      const pkg: INpmRegistryModule = (await firstValueFrom(
+        this.httpService.get(`https://registry.npmjs.org/${encodeURIComponent(pluginName).replace(RE_ENCODED_AT, '@')}`),
+      )).data
+      const manifest = pkg.versions?.[pluginVersion] as (IPackageJson & { allowScripts?: unknown }) | undefined
+      const declared = manifest?.allowScripts
+
+      if (Array.isArray(declared)) {
+        for (const name of declared) {
+          if (typeof name === 'string' && name.length) {
+            allowed.add(name)
+          }
+        }
+      } else if (declared && typeof declared === 'object') {
+        for (const [name, enabled] of Object.entries(declared)) {
+          if (enabled === true) {
+            allowed.add(name)
+          }
+        }
+      }
+    } catch (error) {
+      this.logger.debug(`Could not read allowScripts for ${pluginName}@${pluginVersion}: ${error.message}`)
+    }
+
+    return [...allowed]
+  }
+
+  /**
    * Executes an NPM command
    * @param command
    * @param cwd
@@ -2107,12 +2342,13 @@ export class PluginsService {
       client.emit('stdout', yellow(`You may experience issues while running on Node.js ${process.version}.\n\r\n\r`))
     }
 
-    // Set up the environment for the call
-    const env = {}
-    Object.assign(env, process.env)
+    // Build the npm-spawn env from a sanitised copy of process.env so a
+    // malicious plugin's postinstall script cannot read secret-shaped
+    // keys (cloud creds, CI tokens, *_SECRET / *_PASSWORD / *_PRIVATE_KEY)
+    // that happened to be set when the UI was launched.
+    const env = this.sanitizeNpmEnv(process.env)
     Object.assign(env, {
       npm_config_global_style: 'true',
-      npm_config_unsafe_perm: 'true',
       npm_config_update_notifier: 'false',
       npm_config_prefer_online: 'true',
       npm_config_foreground_scripts: 'true',
@@ -2138,40 +2374,48 @@ export class PluginsService {
     client.emit('stdout', cyan(`DIR: ${cwd}\n\r`))
     client.emit('stdout', cyan(`CMD: ${command.join(' ')}\n\r\n\r`))
 
-    // Clear the installed plugins cache
-    this.installedPluginsCache.del('installed-plugins')
+    this.pluginManagementInProgress += 1
+    try {
+      await new Promise((res, rej) => {
+        const term = this.nodePtyService.spawn(command.shift(), command, {
+          name: 'xterm-color',
+          cols: cols || 80,
+          rows: rows || 30,
+          cwd,
+          env,
+        })
 
-    await new Promise((res, rej) => {
-      const term = this.nodePtyService.spawn(command.shift(), command, {
-        name: 'xterm-color',
-        cols: cols || 80,
-        rows: rows || 30,
-        cwd,
-        env,
+        // Send stdout data from the process to all clients
+        term.onData((data) => {
+          client.emit('stdout', data)
+        })
+
+        // Send an error message to the client if the command does not exit with code 0
+        term.onExit(({ exitCode }) => {
+          if (exitCode === 0) {
+            clearTimeout(timeoutTimer)
+            client.emit('stdout', green('\n\rOperation succeeded!.\n\r'))
+            res(null)
+          } else {
+            clearTimeout(timeoutTimer)
+            rej(new Error(`Operation failed with code ${exitCode}.\n\rYou can download this log file for future reference.\n\rSee https://github.com/homebridge/homebridge-config-ui-x/wiki/Troubleshooting for help.`))
+          }
+        })
+
+        // If the command spends to long trying to execute kill it after 5 minutes
+        timeoutTimer = setTimeout(() => {
+          term.kill('SIGTERM')
+        }, 300000)
       })
-
-      // Send stdout data from the process to all clients
-      term.onData((data) => {
-        client.emit('stdout', data)
-      })
-
-      // Send an error message to the client if the command does not exit with code 0
-      term.onExit(({ exitCode }) => {
-        if (exitCode === 0) {
-          clearTimeout(timeoutTimer)
-          client.emit('stdout', green('\n\rOperation succeeded!.\n\r'))
-          res(null)
-        } else {
-          clearTimeout(timeoutTimer)
-          rej(new Error(`Operation failed with code ${exitCode}.\n\rYou can download this log file for future reference.\n\rSee https://github.com/homebridge/homebridge-config-ui-x/wiki/Troubleshooting for help.`))
-        }
-      })
-
-      // If the command spends to long trying to execute kill it after 5 minutes
-      timeoutTimer = setTimeout(() => {
-        term.kill('SIGTERM')
-      }, 300000)
-    })
+    } finally {
+      // Invalidate the cache only after npm exits, not before — invalidating
+      // up front would let concurrent /plugins or /auth/settings calls walk
+      // the filesystem mid-install and re-cache a half-installed snapshot
+      // for 60s, leaving the UI showing the wrong version (or "not
+      // installed") for up to a minute after success.
+      this.installedPluginsCache.del('installed-plugins')
+      this.pluginManagementInProgress -= 1
+    }
   }
 
   /**
@@ -2191,6 +2435,38 @@ export class PluginsService {
         this.logger.error(`Failed to re-create custom plugin directory as ${e.message}.`)
       }
     }
+  }
+
+  /**
+   * Build a copy of `process.env` with secret-shaped keys removed before
+   * spawning npm. A malicious plugin's postinstall script runs in this
+   * env; without the strip, anything the UI inherited (AWS keys, CI
+   * tokens, custom *_PASSWORD vars) would be readable by the script.
+   *
+   * Conservative strip: drop common cloud / CI credential prefixes plus a
+   * pattern match for `SECRET`, `PASSWORD`, `PASSWD`, `PRIVATE_KEY`, and
+   * trailing-`_TOKEN`. Everything else (PATH, HOME, locale, npm_*,
+   * HOMEBRIDGE_*, UIX_*) passes through unchanged because npm and many
+   * plugin postinstall steps legitimately depend on it.
+   */
+  public sanitizeNpmEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    const droppedPrefixes = ['AWS_', 'AZURE_', 'GOOGLE_APPLICATION_', 'GCP_']
+    const droppedExact = new Set(['GITHUB_TOKEN', 'GH_TOKEN', 'NPM_TOKEN'])
+    const droppedPattern = /SECRET|PASSWORD|PASSWD|PRIVATE_KEY|_TOKEN$/i
+    const result: NodeJS.ProcessEnv = {}
+    for (const [key, value] of Object.entries(env)) {
+      if (droppedExact.has(key)) {
+        continue
+      }
+      if (droppedPrefixes.some(prefix => key.startsWith(prefix))) {
+        continue
+      }
+      if (droppedPattern.test(key)) {
+        continue
+      }
+      result[key] = value
+    }
+    return result
   }
 
   /**
@@ -2224,9 +2500,19 @@ export class PluginsService {
     }
 
     return new Promise((res) => {
-      // Join command and args into a single string to avoid DEP0190 deprecation warning
-      const fullCommand = command.join(' ')
-      const child = spawn(fullCommand, { shell: true })
+      // Array form: this.npm[0] is derived from env vars on Windows, so
+      // shell-mode spawn would let any metacharacters in it be interpreted.
+      // Node 20+ throws EINVAL synchronously when spawning a .cmd/.bat
+      // without shell:true (CVE-2024-27980), and cache clean is
+      // best-effort, so swallow either failure mode and continue.
+      let child: ReturnType<typeof spawn>
+      try {
+        child = spawn(command[0], command.slice(1))
+      } catch (e) {
+        this.logger.warn(`Skipped npm cache clean as ${e.message}.`)
+        res(null)
+        return
+      }
 
       child.on('exit', (code) => {
         this.logger.log(`Executed npm cache clear command with exit code ${code}.`)
@@ -2234,7 +2520,7 @@ export class PluginsService {
       })
 
       child.on('error', () => {
-        // Do nothing
+        res(null)
       })
     })
   }
@@ -2253,55 +2539,72 @@ export class PluginsService {
       )
       const pluginListData = pluginList.data
 
-      this.verifiedPlugins = []
-      this.verifiedPlusPlugins = []
-      this.pluginIcons = {}
-      this.hiddenPlugins = []
-      this.hiddenScopes = []
-      this.unmaintainedPlugins = []
-      this.pluginAuthors = {}
-      this.pluginNames = {}
-      this.pluginChangelogs = {}
-      this.newScopePlugins = {}
-      this.scopedPluginNames = []
+      // Populate locals first, then swap the service fields over in one
+      // synchronous block. Clearing the fields up front and pushing into
+      // them in-place would let any concurrent reader observe the cache
+      // mid-rebuild (the windows are narrow but real on reload paths
+      // that fan out to several callers).
+      const verifiedPlugins: string[] = []
+      const verifiedPlusPlugins: string[] = []
+      const pluginIcons: Record<string, string> = {}
+      const hiddenPlugins: string[] = []
+      const hiddenScopes: string[] = []
+      const unmaintainedPlugins: string[] = []
+      const pluginAuthors: Record<string, string> = {}
+      const pluginNames: Record<string, string> = {}
+      const pluginChangelogs: Record<string, string> = {}
+      const newScopePlugins: Record<string, PluginListNewScopeItem> = {}
+      const scopedPluginNames: string[] = []
 
       Object.keys(pluginListData).forEach((key) => {
         if (key.startsWith('@homebridge-plugins/')) {
-          this.scopedPluginNames.push(key)
+          scopedPluginNames.push(key)
         }
         const plugin: PluginListItem = pluginListData[key]
         if (plugin.i) {
-          this.pluginIcons[key] = `icons/${plugin.i}.png`
+          pluginIcons[key] = `icons/${plugin.i}.png`
         }
         if (plugin.h) {
           if (key.endsWith('/')) {
-            this.hiddenScopes.push(key)
+            hiddenScopes.push(key)
           } else {
-            this.hiddenPlugins.push(key)
+            hiddenPlugins.push(key)
           }
         }
         if (plugin.u) {
-          this.unmaintainedPlugins.push(key)
+          unmaintainedPlugins.push(key)
         }
         if (plugin.a) {
-          this.pluginAuthors[key] = plugin.a
+          pluginAuthors[key] = plugin.a
         }
         if (plugin.n) {
-          this.pluginNames[key] = plugin.n
+          pluginNames[key] = plugin.n
         }
         if (plugin.s) {
-          this.newScopePlugins[key] = plugin.s
+          newScopePlugins[key] = plugin.s
         }
         if (plugin.v) {
-          this.verifiedPlugins.push(key)
+          verifiedPlugins.push(key)
         }
         if (plugin.p) {
-          this.verifiedPlusPlugins.push(key)
+          verifiedPlusPlugins.push(key)
         }
         if (plugin.c) {
-          this.pluginChangelogs[key] = plugin.c
+          pluginChangelogs[key] = plugin.c
         }
       })
+
+      this.verifiedPlugins = verifiedPlugins
+      this.verifiedPlusPlugins = verifiedPlusPlugins
+      this.pluginIcons = pluginIcons
+      this.hiddenPlugins = hiddenPlugins
+      this.hiddenScopes = hiddenScopes
+      this.unmaintainedPlugins = unmaintainedPlugins
+      this.pluginAuthors = pluginAuthors
+      this.pluginNames = pluginNames
+      this.pluginChangelogs = pluginChangelogs
+      this.newScopePlugins = newScopePlugins
+      this.scopedPluginNames = scopedPluginNames
     } catch (e) {
       // Try again in 60 seconds
       this.pluginListRetryTimeout = setTimeout(() => this.loadPluginList(), 60000)

@@ -177,6 +177,12 @@ export interface MatterTemperatureMeasurementCluster extends Record<string, unkn
   maxMeasuredValue?: number
 }
 
+export interface MatterElectricalPowerMeasurementCluster extends Record<string, unknown> {
+  voltage?: number | null // millivolts
+  activeCurrent?: number | null // milliamps
+  activePower?: number | null // milliwatts
+}
+
 /**
  * Matter RelativeHumidityMeasurement cluster attributes
  */
@@ -224,6 +230,38 @@ export interface MatterPM25ConcentrationMeasurementCluster extends Record<string
  */
 export interface MatterPM10ConcentrationMeasurementCluster extends Record<string, unknown> {
   measuredValue: number | null // µg/m³
+  minMeasuredValue?: number
+  maxMeasuredValue?: number
+  measurementUnit?: number
+  measurementMedium?: number
+}
+
+/**
+ * Matter Switch cluster attributes (GenericSwitch — stateless buttons/remotes)
+ */
+export interface MatterSwitchCluster extends Record<string, unknown> {
+  currentPosition?: number // 0 = released, >= 1 = button position pressed
+  numberOfPositions?: number
+  multiPressMax?: number
+}
+
+/**
+ * Matter ValveConfigurationAndControl cluster attributes (water valves)
+ * States: 0 = Closed, 1 = Open, 2 = Transitioning
+ */
+export interface MatterValveConfigurationAndControlCluster extends Record<string, unknown> {
+  currentState?: number | null
+  targetState?: number | null
+  openDuration?: number | null
+  remainingDuration?: number | null
+}
+
+/**
+ * Matter gas ConcentrationMeasurement cluster attributes
+ * (CO in ppm; NO2 and Ozone in ppb by default)
+ */
+export interface MatterConcentrationMeasurementCluster extends Record<string, unknown> {
+  measuredValue: number | null
   minMeasuredValue?: number
   maxMeasuredValue?: number
   measurementUnit?: number
@@ -368,10 +406,16 @@ export interface MatterClusters extends Record<string, unknown> {
   airQuality?: MatterAirQualityCluster
   pm25ConcentrationMeasurement?: MatterPM25ConcentrationMeasurementCluster
   pm10ConcentrationMeasurement?: MatterPM10ConcentrationMeasurementCluster
+  carbonMonoxideConcentrationMeasurement?: MatterConcentrationMeasurementCluster
+  nitrogenDioxideConcentrationMeasurement?: MatterConcentrationMeasurementCluster
+  ozoneConcentrationMeasurement?: MatterConcentrationMeasurementCluster
   doorLock?: MatterDoorLockCluster
   windowCovering?: MatterWindowCoveringCluster
   fanControl?: MatterFanControlCluster
   thermostat?: MatterThermostatCluster
+  switch?: MatterSwitchCluster
+  valveConfigurationAndControl?: MatterValveConfigurationAndControlCluster
+  electricalPowerMeasurement?: MatterElectricalPowerMeasurementCluster
 }
 
 /**

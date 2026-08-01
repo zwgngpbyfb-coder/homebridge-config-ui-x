@@ -10,6 +10,7 @@ import process from 'node:process'
 import { pathExists, remove } from 'fs-extra/esm'
 import { gte, lt } from 'semver'
 
+import { RE_OS_USERNAME } from '../../core/regex.constants.js'
 import { BasePlatform } from '../base-platform.js'
 
 export class DarwinInstaller extends BasePlatform {
@@ -40,7 +41,7 @@ export class DarwinInstaller extends BasePlatform {
       await this.hbService.printPostInstallInstructions()
     } catch (e) {
       console.error(e.toString())
-      this.hbService.logger('ERROR: Failed Operation', 'fail')
+      this.hbService.logger.error('ERROR: Failed Operation')
     }
   }
 
@@ -53,14 +54,14 @@ export class DarwinInstaller extends BasePlatform {
 
     try {
       if (existsSync(this.plistPath)) {
-        this.hbService.logger(`Removed ${this.hbService.serviceName} Service`, 'succeed')
+        this.hbService.logger.success(`Removed ${this.hbService.serviceName} Service`)
         unlinkSync(this.plistPath)
       } else {
-        this.hbService.logger(`Could not find installed ${this.hbService.serviceName} Service.`, 'fail')
+        this.hbService.logger.error(`Could not find installed ${this.hbService.serviceName} Service.`)
       }
     } catch (e) {
       console.error(e.toString())
-      this.hbService.logger('ERROR: Failed Operation', 'fail')
+      this.hbService.logger.error('ERROR: Failed Operation')
     }
   }
 
@@ -70,11 +71,11 @@ export class DarwinInstaller extends BasePlatform {
   public async start() {
     this.checkForRoot()
     try {
-      this.hbService.logger(`Starting ${this.hbService.serviceName} Service...`)
+      this.hbService.logger.log(`Starting ${this.hbService.serviceName} Service...`)
       execFileSync('launchctl', ['load', '-w', this.plistPath])
-      this.hbService.logger(`${this.hbService.serviceName} Started`, 'succeed')
+      this.hbService.logger.success(`${this.hbService.serviceName} Started`)
     } catch (e) {
-      this.hbService.logger(`Failed to start ${this.hbService.serviceName}`, 'fail')
+      this.hbService.logger.error(`Failed to start ${this.hbService.serviceName}`)
     }
   }
 
@@ -84,11 +85,11 @@ export class DarwinInstaller extends BasePlatform {
   public async stop() {
     this.checkForRoot()
     try {
-      this.hbService.logger(`Stopping ${this.hbService.serviceName} Service...`)
+      this.hbService.logger.log(`Stopping ${this.hbService.serviceName} Service...`)
       execFileSync('launchctl', ['unload', '-w', this.plistPath])
-      this.hbService.logger(`${this.hbService.serviceName} Stopped`, 'succeed')
+      this.hbService.logger.success(`${this.hbService.serviceName} Stopped`)
     } catch (e) {
-      this.hbService.logger(`Failed to stop ${this.hbService.serviceName}`, 'fail')
+      this.hbService.logger.error(`Failed to stop ${this.hbService.serviceName}`)
     }
   }
 
@@ -98,9 +99,12 @@ export class DarwinInstaller extends BasePlatform {
   public async restart() {
     this.checkForRoot()
     await this.stop()
-    setTimeout(async () => {
-      await this.start()
-    }, 2000)
+    // Wait the post-stop settle period, then await start() so the outer
+    // promise reflects the real outcome. A fire-and-forget setTimeout
+    // would resolve before the service is back up and would turn any
+    // start() failure into an unhandled rejection.
+    await new Promise(resolve => setTimeout(resolve, 2000))
+    await this.start()
   }
 
   /**
@@ -122,29 +126,29 @@ export class DarwinInstaller extends BasePlatform {
         },
       }).toString('utf8')
 
-      execSync('npm rebuild --unsafe-perm', {
+      execSync('npm rebuild', {
         cwd: process.env.UIX_BASE_PATH,
         stdio: 'inherit',
       })
-      this.hbService.logger(`Rebuilt homebridge-config-ui-x for Node.js ${targetNodeVersion}.`, 'succeed')
+      this.hbService.logger.success(`Rebuilt homebridge-config-ui-x for Node.js ${targetNodeVersion}.`)
 
       if (all === true) {
         // Rebuild all modules
         try {
-          execSync('npm rebuild --unsafe-perm', {
+          execSync('npm rebuild', {
             cwd: npmGlobalPath,
             stdio: 'inherit',
           })
-          this.hbService.logger(`Rebuilt plugins in ${npmGlobalPath} for Node.js ${targetNodeVersion}.`, 'succeed')
+          this.hbService.logger.success(`Rebuilt plugins in ${npmGlobalPath} for Node.js ${targetNodeVersion}.`)
         } catch (e) {
-          this.hbService.logger('Could not rebuild all modules - check Homebridge logs.', 'warn')
+          this.hbService.logger.warn('Could not rebuild all modules - check Homebridge logs.')
         }
       }
 
       await this.setNpmPermissions(npmGlobalPath)
     } catch (e) {
       console.error(e.toString())
-      this.hbService.logger('ERROR: Failed Operation', 'fail')
+      this.hbService.logger.error('ERROR: Failed Operation')
     }
   }
 
@@ -183,13 +187,13 @@ export class DarwinInstaller extends BasePlatform {
    */
   private checkForRoot() {
     if (process.getuid() !== 0) {
-      this.hbService.logger('ERROR: This command must be executed using sudo on macOS', 'fail')
-      this.hbService.logger(`sudo hb-service ${this.hbService.action}`, 'fail')
+      this.hbService.logger.error('ERROR: This command must be executed using sudo on macOS')
+      this.hbService.logger.error(`sudo hb-service ${this.hbService.action}`)
       process.exit(1)
     }
     if (!process.env.SUDO_USER && !this.hbService.asUser) {
-      this.hbService.logger('ERROR: Could not detect user. Pass in the user you want to run Homebridge as using the --user flag eg.', 'fail')
-      this.hbService.logger(`sudo hb-service ${this.hbService.action} --user your-user`, 'fail')
+      this.hbService.logger.error('ERROR: Could not detect user. Pass in the user you want to run Homebridge as using the --user flag eg.')
+      this.hbService.logger.error(`sudo hb-service ${this.hbService.action} --user your-user`)
       process.exit(1)
     }
     this.user = this.hbService.asUser || process.env.SUDO_USER
@@ -208,12 +212,24 @@ export class DarwinInstaller extends BasePlatform {
    * Resolves the target user home directory when running the installation command as SUDO
    */
   private getUserHomeDir() {
+    // Refuse to resolve a home directory for an unvalidated username.
+    // Routing the value through a shell here would let a crafted
+    // `--user 'foo"; rm -rf /; echo "'` execute as root at install-time.
+    if (!RE_OS_USERNAME.test(this.user)) {
+      this.hbService.logger.warn(
+        `WARNING: Refusing to resolve home directory — invalid username "${this.user}".`,
+      )
+      return homedir()
+    }
     try {
-      const realHomeDir = execSync(`eval echo "~${this.user}"`).toString('utf8').trim()
-      if (realHomeDir.charAt(0) === '~') {
-        throw new Error('Could not resolve user home directory')
+      // dscl is the canonical macOS directory-services lookup. execFileSync
+      // (no shell) keeps the validated username out of any shell parser.
+      const output = execFileSync('dscl', ['.', '-read', `/Users/${this.user}`, 'NFSHomeDirectory']).toString('utf8').trim()
+      const match = output.match(/NFSHomeDirectory: (.+)$/m)
+      if (match && match[1] && match[1].charAt(0) === '/') {
+        return match[1].trim()
       }
-      return realHomeDir
+      throw new Error(`Could not resolve user home directory for ${this.user}`)
     } catch (e) {
       return homedir()
     }
@@ -226,18 +242,18 @@ export class DarwinInstaller extends BasePlatform {
     this.checkForRoot()
 
     if (!['x64', 'arm64'].includes(process.arch)) {
-      this.hbService.logger(`Architecture not supported: ${process.arch}.`, 'fail')
+      this.hbService.logger.error(`Architecture not supported: ${process.arch}.`)
       process.exit(1)
     }
 
     if (process.arch === 'arm64' && lt(job.target, '18.0.0')) {
-      this.hbService.logger('macOS M1 / arm64 support is only available from Node.js v18 or later', 'fail')
+      this.hbService.logger.error('macOS M1 / arm64 support is only available from Node.js v18 or later')
       process.exit(1)
     }
 
     // Node.js 18+ requires macOS 10.15 or later, which starts with Darwin 19.0.0
     if (lt(release(), '19.0.0') && gte(job.target, '18.0.0')) {
-      this.hbService.logger('macOS Catalina 10.15 or later is required to install Node.js v18 or later', 'fail')
+      this.hbService.logger.error('macOS Catalina 10.15 or later is required to install Node.js v18 or later')
       process.exit(1)
     }
 
@@ -246,11 +262,11 @@ export class DarwinInstaller extends BasePlatform {
 
     // Only allow updates when installed using the official Node.js installer / Homebridge package
     if (targetPath !== '/usr/local' && !targetPath.startsWith('/Library/Application Support/Homebridge/node-')) {
-      this.hbService.logger(`Cannot update Node.js on your system. Non-standard installation path detected: ${targetPath}`, 'fail')
+      this.hbService.logger.error(`Cannot update Node.js on your system. Non-standard installation path detected: ${targetPath}`)
       process.exit(1)
     }
 
-    this.hbService.logger(`Target: ${targetPath}`)
+    this.hbService.logger.log(`Target: ${targetPath}`)
 
     try {
       const archivePath = await this.hbService.downloadNodejs(downloadUrl)
@@ -279,10 +295,10 @@ export class DarwinInstaller extends BasePlatform {
       if (await pathExists(this.plistPath)) {
         await this.restart()
       } else {
-        this.hbService.logger('Please restart Homebridge for the changes to take effect.', 'warn')
+        this.hbService.logger.warn('Please restart Homebridge for the changes to take effect.')
       }
     } catch (e) {
-      this.hbService.logger(`Failed to update Node.js: ${e.message}`, 'fail')
+      this.hbService.logger.error(`Failed to update Node.js: ${e.message}`)
       process.exit(1)
     }
   }
@@ -325,8 +341,8 @@ export class DarwinInstaller extends BasePlatform {
       execSync(`chown -R ${this.user}:admin "${npmGlobalPath}"`)
       execSync(`chown -R ${this.user}:admin "$(dirname $(which npm))"`)
     } catch (e) {
-      this.hbService.logger(`ERROR: User "${this.user}" does not have write access to the global npm modules path.`, 'fail')
-      this.hbService.logger('You can fix this issue by running the following commands:', 'fail')
+      this.hbService.logger.error(`ERROR: User "${this.user}" does not have write access to the global npm modules path.`)
+      this.hbService.logger.error('You can fix this issue by running the following commands:')
 
       /* eslint-disable no-console */
       console.log('')
@@ -335,7 +351,7 @@ export class DarwinInstaller extends BasePlatform {
       console.log('')
       /* eslint-enable no-console */
 
-      this.hbService.logger('Once you have done this run the hb-service install command again to complete your installation.', 'fail')
+      this.hbService.logger.error('Once you have done this run the hb-service install command again to complete your installation.')
       process.exit(1)
     }
   }
@@ -384,7 +400,12 @@ export class DarwinInstaller extends BasePlatform {
       '    <key>EnvironmentVariables</key>',
       '        <dict>',
       '            <key>PATH</key>',
-      `                <string>${process.env.PATH}</string>`,
+      // Hardcoded sane PATH instead of process.env.PATH so the daemon
+      // doesn't inherit the installer shell's PATH (often nvm-/brew-
+      // shaped) and then fail to find `node`/`npm` after the user's
+      // shell environment changes. dirname(process.execPath) is added
+      // so the running Node binary's directory is always discoverable.
+      `                <string>${dirname(process.execPath)}:/opt/homebridge/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>`,
       '            <key>HOME</key>',
       `                <string>${this.getUserHomeDir()}</string>`,
       '            <key>UIX_STORAGE_PATH</key>',

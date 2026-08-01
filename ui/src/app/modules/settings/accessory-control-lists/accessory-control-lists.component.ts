@@ -6,9 +6,11 @@ import { NgbTooltip } from '@ng-bootstrap/ng-bootstrap/tooltip'
 import { TranslatePipe, TranslateService } from '@ngx-translate/core'
 import { ToastrService } from 'ngx-toastr'
 
+import { AccessoryOverviewCacheService } from '@/app/core/caching/accessory-overview-cache.service'
 import { ApiService } from '@/app/core/communication/api.service'
 import { ACCESSORY_CONTROL_LISTS_MODAL_DATA } from '@/app/core/modal-data-tokens'
 import { SettingsService } from '@/app/core/ui/settings.service'
+import { HttpErrorService } from '@/app/core/utilities/http-error.service'
 import { Pairing } from '@/app/modules/settings/accessory-control-lists/accessory-control-lists.interfaces'
 
 @Component({
@@ -26,7 +28,9 @@ import { Pairing } from '@/app/modules/settings/accessory-control-lists/accessor
 export class AccessoryControlListsComponent implements OnInit {
   // Injected dependencies
   private $activeModal = inject(NgbActiveModal)
+  private $accessoryOverview = inject(AccessoryOverviewCacheService)
   private $api = inject(ApiService)
+  private $errors = inject(HttpErrorService)
   private $settings = inject(SettingsService)
   private $toastr = inject(ToastrService)
   private $translate = inject(TranslateService)
@@ -57,14 +61,14 @@ export class AccessoryControlListsComponent implements OnInit {
     this.originalBlacklist = [...this.updatedBlacklist]
 
     try {
-      const pairings: Pairing[] = await this.$api.get('/server/pairings')
+      const { pairings } = await this.$accessoryOverview.get<any, any, Pairing>()
       this.mainPairing.set(pairings.find((p: Pairing) => p._main))
       this.pairings.set(pairings
         .filter((p: Pairing) => !p._main)
         .sort((a: Pairing, b: Pairing) => a.name.localeCompare(b.name)))
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.$activeModal.close()
     }
   }
@@ -93,7 +97,7 @@ export class AccessoryControlListsComponent implements OnInit {
     } catch (error: any) {
       this.clicked.set(false)
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
     }
   }
 

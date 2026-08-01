@@ -27,7 +27,7 @@
       <i class="fas fa-circle-notch fa-spin grey-text" aria-hidden="true"></i>
     </button>
   }
-  <! -- Matter Devices - ->
+  <!-- Matter Devices -->
   @if (service().protocol === 'matter') {
     @switch (service().customType || service().deviceType) {
       @case ('OnOffLight') {
@@ -134,6 +134,26 @@
         <app-matter-thermostat [service]="service()" [readyForControl]="$accessories.matterReadyForControl">
           {{ 'accessories.core.thermostat' | translate }}
         </app-matter-thermostat>
+      }
+      @case ('RoomAirConditioner') {
+        <app-matter-thermostat [service]="service()" [readyForControl]="$accessories.matterReadyForControl">
+          {{ 'accessories.core.heater_cooler' | translate }}
+        </app-matter-thermostat>
+      }
+      @case ('GenericSwitch') {
+        <app-matter-generic-switch [service]="service()">
+          {{ 'accessories.core.stateless_programmable_switch' | translate }}
+        </app-matter-generic-switch>
+      }
+      @case ('WaterValve') {
+        <app-matter-water-valve [service]="service()" [readyForControl]="$accessories.matterReadyForControl">
+          {{ 'accessories.core.valve' | translate }}
+        </app-matter-water-valve>
+      }
+      @case ('Pump') {
+        <app-matter-pump [service]="service()" [readyForControl]="$accessories.matterReadyForControl">
+          {{ 'accessories.core.pump' | translate }}
+        </app-matter-pump>
       }
       @default {
         <app-matter-unknown [service]="service()">{{ service().humanType }}</app-matter-unknown>

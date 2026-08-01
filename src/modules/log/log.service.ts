@@ -1,26 +1,32 @@
 import type { EventEmitter } from 'node:events'
 
-import { exec } from 'node:child_process'
+import { exec, spawn } from 'node:child_process'
 import { createReadStream, existsSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { platform } from 'node:os'
 import process from 'node:process'
 
 import { Inject, Injectable } from '@nestjs/common'
-import { cyan, red, yellow } from 'bash-color'
+import { cyan, green, red, yellow } from 'bash-color'
 import { satisfies } from 'semver'
 import { Tail } from 'tail'
 
 import { ConfigService } from '../../core/config/config.service.js'
 import { NodePtyService } from '../../core/node-pty/node-pty.service.js'
+import { RE_SUPERVISOR_DEBUG_LINE, RE_SUPERVISOR_LEVEL_TAG } from '../../core/regex.constants.js'
 import { TermSize } from '../platform-tools/terminal/terminal.interfaces.js'
+
+// How long a trailing partial line is held back waiting for its terminator
+// before being flushed to the client anyway
+const PARTIAL_LINE_FLUSH_MS = 50
 
 @Injectable()
 export class LogService {
   private command: string[]
   private useNative = false
-  private ending = false
   private nativeTail: Tail
+  private activeClients = new WeakSet<EventEmitter>()
+  private logBuffers = new WeakMap<EventEmitter, { buffer: string, flushTimeout: ReturnType<typeof setTimeout> }>()
 
   constructor(
     @Inject(ConfigService) private readonly configService: ConfigService,
@@ -56,7 +62,20 @@ export class LogService {
    * @param size
    */
   public connect(client: EventEmitter, size: TermSize) {
-    this.ending = false
+    // Guard against a single socket asking for a log stream twice. Without this,
+    // duplicate `tail-log` events attach two listeners to the shared native Tail
+    // / spawn two child processes, and every line is delivered to the client
+    // twice (see #2806). The matching `delete` happens in the per-method `onEnd`
+    // cleanups for paths that actually start a stream, or inline on the
+    // early-exit paths below (no log file / unreadable / not configured). If an
+    // early-exit path forgot to release the guard, the socket would stay
+    // "active" forever and every later `tail-log` on the same (reused) socket
+    // would be silently dropped — leaving the logs panel blank after the user
+    // navigates away and back (common in dev/watch, where no log file exists).
+    if (this.activeClients.has(client)) {
+      return
+    }
+    this.activeClients.add(client)
 
     if (!satisfies(process.version, `>=${this.configService.minimumNodeVersion}`)) {
       client.emit('stdout', yellow(`Node.js v${this.configService.minimumNodeVersion} higher is required for ${this.configService.name}.\n\r`))
@@ -74,6 +93,9 @@ export class LogService {
     } else {
       client.emit('stdout', red('Cannot show logs. The log option is not configured correctly in your Homebridge config.json file.\r\n\r\n'))
       client.emit('stdout', cyan('See https://homebridge.io/w/JtHrm for instructions or use hb-service.\r\n'))
+      // No stream was started here, so no `onEnd` will ever run to release the
+      // guard — release it now so a later `tail-log` on this socket isn't dropped.
+      this.activeClients.delete(client)
     }
   }
 
@@ -84,61 +106,128 @@ export class LogService {
    */
   private tailLog(client: EventEmitter, size: TermSize) {
     const command = [...this.command]
+    // Per-client closure flag. A shared instance-level `ending` would
+    // let one client's disconnect suppress the "tail exited" diagnostic
+    // for every other client's tail process.
+    let ending = false
 
-    // Spawn the process that will output the logs
-    const term = this.nodePtyService.spawn(command.shift(), command, {
-      name: 'xterm-color',
-      cols: size.cols,
-      rows: size.rows,
-      cwd: this.configService.storagePath,
-      env: process.env,
-    })
+    // On Windows, avoid PTY for PowerShell to prevent ConPTY attach failures
+    if (platform() === 'win32') {
+      const proc = spawn(command[0], command.slice(1), {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        cwd: this.configService.storagePath,
+        env: process.env,
+      })
 
-    // Send stdout data from the process to the client
-    term.onData((data) => {
-      client.emit('stdout', data)
-    })
-
-    // Send an error message to the client if the log tailing process exits early
-    term.onExit((code) => {
-      try {
-        if (!this.ending) {
-          client.emit('stdout', '\n\r')
-          client.emit('stdout', red(`The log tail command ${command.join(' ')} exited with code ${code.exitCode}.\n\r`))
-          client.emit('stdout', red('Please check the command in your config.json is correct.\n\r\n\r'))
-          client.emit('stdout', cyan('See https://github.com/homebridge/homebridge-config-ui-x/wiki/Manual-Configuration#log-viewer-configuration for instructions.\r\n'))
+      // Send stdout data from the process to the client
+      proc.stdout?.on('data', (data) => {
+        try {
+          this.emitMessage(client, data.toString('utf8').split('\n').join('\n\r'))
+        } catch (e) {
+          // The client socket probably closed
         }
-      } catch (e) {
-        // The client socket probably closed
+      })
+
+      // Send stderr data from the process to the client
+      proc.stderr?.on('data', (data) => {
+        try {
+          this.emitMessage(client, data.toString('utf8').split('\n').join('\n\r'))
+        } catch (e) {
+          // The client socket probably closed
+        }
+      })
+
+      // Send an error message to the client if the log tailing process exits early
+      proc.on('exit', (code) => {
+        try {
+          if (!ending) {
+            this.flushMessage(client)
+            client.emit('stdout', '\n\r')
+            client.emit('stdout', red(`The log tail command ${command.join(' ')} exited with code ${code}.\n\r`))
+            client.emit('stdout', red('Please check the command in your config.json is correct.\n\r\n\r'))
+            client.emit('stdout', cyan('See https://github.com/homebridge/homebridge-config-ui-x/wiki/Manual-Configuration#log-viewer-configuration for instructions.\r\n'))
+          }
+        } catch (e) {
+          // The client socket probably closed
+        }
+      })
+
+      // Cleanup on disconnect
+      const onEnd = () => {
+        ending = true
+        this.activeClients.delete(client)
+        this.discardMessageBuffer(client)
+
+        client.removeAllListeners('end')
+        client.removeAllListeners('disconnect')
+
+        try {
+          proc.kill()
+        } catch (e) { }
       }
-    })
 
-    // Handle resize events
-    client.on('resize', (resize: { rows: number, cols: number }) => {
-      try {
-        term.resize(resize.cols, resize.rows)
-      } catch (e) {}
-    })
+      client.on('end', onEnd)
+      client.on('disconnect', onEnd)
+    } else {
+      // PTY mode for non-Windows platforms
+      const term = this.nodePtyService.spawn(command.shift(), command, {
+        name: 'xterm-color',
+        cols: size.cols,
+        rows: size.rows,
+        cwd: this.configService.storagePath,
+        env: process.env,
+      })
 
-    // Cleanup on disconnect
-    const onEnd = () => {
-      this.ending = true
+      // Send stdout data from the process to the client
+      term.onData((data) => {
+        this.emitMessage(client, data)
+      })
 
-      client.removeAllListeners('resize')
-      client.removeAllListeners('end')
-      client.removeAllListeners('disconnect')
+      // Send an error message to the client if the log tailing process exits early
+      term.onExit((code) => {
+        try {
+          if (!ending) {
+            this.flushMessage(client)
+            client.emit('stdout', '\n\r')
+            client.emit('stdout', red(`The log tail command ${command.join(' ')} exited with code ${code.exitCode}.\n\r`))
+            client.emit('stdout', red('Please check the command in your config.json is correct.\n\r\n\r'))
+            client.emit('stdout', cyan('See https://github.com/homebridge/homebridge-config-ui-x/wiki/Manual-Configuration#log-viewer-configuration for instructions.\r\n'))
+          }
+        } catch (e) {
+          // The client socket probably closed
+        }
+      })
 
-      try {
-        term.kill()
-      } catch (e) {}
-      // Really make sure the log tail command is killed when using sudo mode
-      if (this.configService.ui.sudo && term && term.pid) {
-        exec(`sudo -n kill -9 ${term.pid}`)
+      // Handle resize events
+      client.on('resize', (resize: { rows: number, cols: number }) => {
+        try {
+          term.resize(resize.cols, resize.rows)
+        } catch (e) { }
+      })
+
+      // Cleanup on disconnect
+      const onEnd = () => {
+        ending = true
+        this.activeClients.delete(client)
+        this.discardMessageBuffer(client)
+
+        client.removeAllListeners('resize')
+        client.removeAllListeners('end')
+        client.removeAllListeners('disconnect')
+
+        try {
+          term.kill()
+        } catch (e) { }
+        // Really make sure the log tail command is killed when using sudo mode
+        if (this.configService.ui.sudo && term && term.pid) {
+          exec(`sudo -n kill -9 ${term.pid}`)
+        }
       }
+
+      client.on('end', onEnd)
+      client.on('disconnect', onEnd)
     }
-
-    client.on('end', onEnd.bind(this))
-    client.on('disconnect', onEnd.bind(this))
   }
 
   /**
@@ -192,14 +281,22 @@ export class LogService {
       const logStream = createReadStream(this.configService.ui.log.path, { start: logStartPosition })
 
       logStream.on('data', (buffer) => {
-        client.emit('stdout', buffer.toString('utf8').split('\n').join('\n\r'))
+        this.emitMessage(client, buffer.toString('utf8').split('\n').join('\n\r'))
       })
 
       logStream.on('end', () => {
+        // The initial dump is done — flush any held partial line right away
+        // (e.g. when the log file does not end with a newline)
+        this.flushMessage(client)
         logStream.close()
       })
     } catch (e) {
       client.emit('stdout', red(`Failed to read log file: ${e.message}\n\r`))
+      // No tail was started (the file is missing or unreadable), so no `onEnd`
+      // will run to release the guard. Release it here, otherwise this socket
+      // stays in activeClients forever and every later `tail-log` on it is
+      // dropped — the logs panel goes blank after navigating away and back.
+      this.activeClients.delete(client)
       return
     }
 
@@ -220,7 +317,7 @@ export class LogService {
 
     // Watch for lines and emit to client
     const onLine = (line: string) => {
-      client.emit('stdout', `${line}\n\r`)
+      this.emitMessage(client, `${line}\n\r`)
     }
 
     const onError = (err: Error) => {
@@ -232,7 +329,8 @@ export class LogService {
 
     // Cleanup on disconnect
     const onEnd = () => {
-      this.ending = true
+      this.activeClients.delete(client)
+      this.discardMessageBuffer(client)
 
       // @ts-expect-error - TS2339: Property removeListener does not exist on type Tail
       this.nativeTail.removeListener('line', onLine)
@@ -250,8 +348,8 @@ export class LogService {
       client.removeAllListeners('disconnect')
     }
 
-    client.on('end', onEnd.bind(this))
-    client.on('disconnect', onEnd.bind(this))
+    client.on('end', onEnd)
+    client.on('disconnect', onEnd)
   }
 
   /**
@@ -266,5 +364,90 @@ export class LogService {
    */
   private logNotConfigured() {
     this.command = null
+  }
+
+  private emitMessage(client: EventEmitter, msg: string) {
+    // Chunks from the pty/stream can split a log line in two, which would let
+    // half a supervisor line slip past the tag handling in processMessage().
+    // Emit up to the last complete line and hold the remainder until its
+    // terminator arrives — or until a short idle timeout, so output that
+    // legitimately ends without a newline still reaches the client.
+    const pending = this.logBuffers.get(client)
+    if (pending) {
+      clearTimeout(pending.flushTimeout)
+    }
+
+    const data = (pending?.buffer ?? '') + msg
+    const lastNewline = data.lastIndexOf('\n')
+
+    // Keep a `\r` directly after the last `\n` with the complete part so
+    // `\n\r` line endings are not split in half
+    const splitAt = lastNewline === -1 ? 0 : (data[lastNewline + 1] === '\r' ? lastNewline + 2 : lastNewline + 1)
+    const partial = data.slice(splitAt)
+
+    if (partial) {
+      this.logBuffers.set(client, {
+        buffer: partial,
+        flushTimeout: setTimeout(() => this.flushMessage(client), PARTIAL_LINE_FLUSH_MS).unref(),
+      })
+    } else {
+      this.logBuffers.delete(client)
+    }
+
+    if (splitAt > 0) {
+      this.processMessage(client, data.slice(0, splitAt))
+    }
+  }
+
+  /**
+   * Emit any held partial line through the normal processing path
+   */
+  private flushMessage(client: EventEmitter) {
+    const pending = this.logBuffers.get(client)
+    if (!pending) {
+      return
+    }
+    clearTimeout(pending.flushTimeout)
+    this.logBuffers.delete(client)
+    this.processMessage(client, pending.buffer)
+  }
+
+  /**
+   * Discard any held partial line without emitting it (client is disconnecting)
+   */
+  private discardMessageBuffer(client: EventEmitter) {
+    const pending = this.logBuffers.get(client)
+    if (pending) {
+      clearTimeout(pending.flushTimeout)
+      this.logBuffers.delete(client)
+    }
+  }
+
+  private processMessage(client: EventEmitter, msg: string) {
+    let output = msg
+
+    // Only lines written by the hb-service supervisor carry the level tags —
+    // Homebridge core and plugin output must pass through untouched, even if
+    // it happens to contain text like `[DEBUG]`.
+    if (process.env.UIX_DEBUG_LOGGING !== '1') {
+      output = output.replace(RE_SUPERVISOR_DEBUG_LINE, '')
+    }
+
+    output = output.replace(RE_SUPERVISOR_LEVEL_TAG, (_match, prefix, level, content) => {
+      switch (level) {
+        case 'SUCCESS':
+          return prefix + green(content)
+        case 'WARN':
+          return prefix + yellow(content)
+        case 'ERROR':
+          return prefix + red(content)
+        default:
+          return prefix + content
+      }
+    })
+
+    if (output) {
+      client.emit('stdout', output)
+    }
   }
 }

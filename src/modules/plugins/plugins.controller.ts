@@ -1,4 +1,4 @@
-import { Controller, Get, Inject, Param, Post, Query, UseGuards } from '@nestjs/common'
+import { Controller, ForbiddenException, Get, Inject, Param, Post, Query, Request, UseGuards } from '@nestjs/common'
 import { AuthGuard } from '@nestjs/passport'
 import { ApiBearerAuth, ApiOperation, ApiParam, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger'
 
@@ -14,9 +14,26 @@ export class PluginsController {
     @Inject(PluginsService) private readonly pluginsService: PluginsService,
   ) {}
 
-  @ApiOperation({ summary: 'Get the list of currently installed Homebridge plugins.' })
+  @ApiOperation({
+    summary: 'Get the list of currently installed Homebridge plugins.',
+    description: 'Pass `?include=config` (admin only) to bundle each plugin\'s saved `config.json` blocks onto the response — used by the plugins page to avoid an N+1 fan-out over `/config-editor/plugin/:name`.',
+  })
+  @ApiQuery({
+    name: 'include',
+    type: 'string',
+    required: false,
+    description: 'Comma-separated list of optional extras to attach. Supported values: `config` (admin only).',
+    example: 'config',
+  })
   @Get()
-  pluginsGet() {
+  pluginsGet(@Request() req: any, @Query('include') include?: string) {
+    const includes = (include ?? '').split(',').map(s => s.trim()).filter(Boolean)
+    if (includes.includes('config')) {
+      if (!req.user?.admin) {
+        throw new ForbiddenException('Admin role required to include plugin config blocks.')
+      }
+      return this.pluginsService.getInstalledPluginsWithConfig()
+    }
     return this.pluginsService.getInstalledPlugins()
   }
 
@@ -90,6 +107,37 @@ export class PluginsController {
   @Get('alias/:pluginName')
   getPluginAlias(@Param('pluginName') pluginName) {
     return this.pluginsService.getPluginAlias(pluginName)
+  }
+
+  @UseGuards(AdminGuard)
+  @ApiOperation({
+    summary: 'Bundled context for plugin editor modals — alias, config schema, saved config blocks, and the plugin\'s child bridges.',
+    description: 'Replaces the four-call fan-out (`/plugins/alias/:name`, `/plugins/config-schema/:name`, `/config-editor/plugin/:name`, `/status/homebridge/child-bridges`) the UI used to issue on every modal open. `configSchema` is `null` for plugins that ship without a `config.schema.json`.',
+  })
+  @ApiParam({ name: 'pluginName', type: 'string' })
+  @ApiResponse({
+    status: 200,
+    description: 'Editor context payload.',
+    schema: {
+      type: 'object',
+      properties: {
+        pluginName: { type: 'string' },
+        alias: {
+          type: 'object',
+          properties: {
+            pluginAlias: { type: 'string', nullable: true },
+            pluginType: { type: 'string', enum: ['platform', 'accessory'], nullable: true },
+          },
+        },
+        configSchema: { type: 'object', nullable: true },
+        config: { type: 'array', items: { type: 'object' } },
+        childBridges: { type: 'array', items: { type: 'object' } },
+      },
+    },
+  })
+  @Get(':pluginName/editor-context')
+  getEditorContext(@Param('pluginName') pluginName: string) {
+    return this.pluginsService.getEditorContext(pluginName)
   }
 
   @UseGuards(AdminGuard)

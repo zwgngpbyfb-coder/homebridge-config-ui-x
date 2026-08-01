@@ -7,6 +7,7 @@ import { ToastrService } from 'ngx-toastr'
 import { ApiService } from '@/app/core/communication/api.service'
 import { RequiredIndicatorComponent } from '@/app/core/components/required-indicator/required-indicator.component'
 import { ADD_USER_MODAL_DATA } from '@/app/core/modal-data-tokens'
+import { HttpErrorService } from '@/app/core/utilities/http-error.service'
 import { User } from '@/app/modules/users/users.interface'
 
 @Component({
@@ -25,6 +26,7 @@ export class UsersAddComponent implements OnInit {
   // Injected dependencies
   private $activeModal = inject(NgbActiveModal)
   private $api = inject(ApiService)
+  private $errors = inject(HttpErrorService)
   private $toastr = inject(ToastrService)
   private $translate = inject(TranslateService)
   private modalData = inject(ADD_USER_MODAL_DATA)
@@ -52,7 +54,7 @@ export class UsersAddComponent implements OnInit {
       await this.$api.post('/users', value)
       this.$activeModal.close()
     } catch (error: any) {
-      this.$toastr.error(error.error?.message || error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
     }
   }
 
@@ -65,26 +67,33 @@ export class UsersAddComponent implements OnInit {
       return null
     }
 
-    const trimmedUsername = control.value.trim()
+    const trimmedUsername = control.value.trim().toLowerCase()
     if (!trimmedUsername) {
       return null
     }
 
-    // Case-sensitive comparison for usernames
+    // Case-insensitive — matches the backend which collides on lower-cased
+    // usernames (auth.service.ts addUser). A case-sensitive check would let
+    // "admin" through when "Admin" already exists, and the form would only
+    // surface the collision as a 409 toast after submit.
     const isDuplicate = this.existingUsers.some(
-      user => user.username === trimmedUsername,
+      user => user.username?.toLowerCase() === trimmedUsername,
     )
 
     return isDuplicate ? { duplicateUsername: true } : null
   }
 
   private matchPassword(AC: AbstractControl): { [key: string]: boolean } | null {
+    const passwordConfirmCtrl = AC.get('passwordConfirm')
     const password = AC.get('password')?.value
-    const passwordConfirm = AC.get('passwordConfirm')?.value
+    const passwordConfirm = passwordConfirmCtrl?.value
+    const otherErrors = { ...(passwordConfirmCtrl?.errors ?? {}) }
+    delete otherErrors.matchPassword
     if (password !== passwordConfirm) {
-      AC.get('passwordConfirm')?.setErrors({ matchPassword: true })
+      passwordConfirmCtrl?.setErrors({ ...otherErrors, matchPassword: true })
       return { matchPassword: true }
     }
+    passwordConfirmCtrl?.setErrors(Object.keys(otherErrors).length ? otherErrors : null)
     return null
   }
 }

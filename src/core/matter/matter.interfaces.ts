@@ -9,6 +9,57 @@
  */
 export interface MatterConfig {
   port?: number
+  /**
+   * When `false`, Matter is configured but not advertised — the config block
+   * and on-disk commissioning storage are preserved so it can be re-enabled
+   * without re-commissioning. Missing/`true` means enabled. Mirrors how
+   * `bridge.hap.enabled: false` disables HAP without losing pairing data.
+   * Only honoured by Homebridge >= 2.0.3-beta.22 (see the `matterDisableInPlace`
+   * feature flag).
+   */
+  enabled?: boolean
+  /**
+   * When `true`, the Matter bridge node itself is NOT advertised, but plugins
+   * may still publish external Matter accessories (each gets its own pairing).
+   * Requires `enabled: false`. Only honoured by Homebridge >= 2.0.3-beta.26
+   * (see the `protocolExternalsOnly` feature flag).
+   */
+  externalsOnly?: boolean
+  /**
+   * When `true`, the Matter mDNS responder runs IPv6-only — no IPv4 sockets
+   * on port 5353 — so it cannot compete with avahi-daemon for IPv4 mDNS
+   * traffic on the same host. Only honoured by Homebridge >= 2.2.0 (see the
+   * `matterDisableIpv4` feature flag).
+   */
+  disableIpv4?: boolean
+}
+
+/**
+ * HAP-bridge configuration interface — used by Homebridge >= 2.0.3-beta.26.
+ * Earlier versions used a boolean `hap` field; the dual shape stays supported
+ * here so config-ui-x keeps working against older homebridge runtimes (see
+ * the `protocolExternalsOnly` feature flag).
+ */
+export interface BridgeHapConfig {
+  /**
+   * Whether HAP is published for this bridge. Default `true`. Set to `false`
+   * to suppress HAP advertisement while preserving pairing data.
+   */
+  enabled?: boolean
+  /**
+   * When `true`, the HAP bridge accessory itself is NOT published, but
+   * plugins may still publish external HAP accessories (each pairs as its
+   * own standalone tile). Requires `enabled: false`.
+   */
+  externalsOnly?: boolean
+  /**
+   * Whether to disable HAP-NodeJS's `addIdentifyingMaterial` publish option,
+   * which appends identifying material derived from the username to the
+   * bridge display name and mDNS service instance name. Defaults to `false`.
+   * Only honoured by Homebridge >= 2.2.2-beta.0 (see the
+   * `hapDisableIdentifyingMaterial` feature flag).
+   */
+  disableIdentifyingMaterial?: boolean
 }
 
 // --- Accessories types ---
@@ -23,6 +74,24 @@ export type MatterEvent
     | { type: 'accessoryRemoved', correlationId?: string, data: MatterAccessoryInfo }
     | { type: 'accessoryControlResponse', correlationId?: string, data: MatterControlResponse }
     | { type: 'accessoryInfo', correlationId?: string, data: MatterAccessoryInfo }
+    | { type: 'monitoringStarted', correlationId?: string, data: MatterMonitoringAck }
+    | { type: 'monitoringStopped', correlationId?: string, data: MatterMonitoringAck }
+
+/**
+ * Ack payload for Matter monitoring lifecycle requests.
+ *
+ * Emitted by Homebridge core in response to `startMatterMonitoring` and
+ * `stopMatterMonitoring` IPC calls. The optional booleans describe which
+ * branch core took (first/last client vs. piggy-backing on an already-active
+ * or already-stopped state) — the UI only needs `success` today, but the
+ * shape is captured here to keep IPC contracts honest.
+ */
+export interface MatterMonitoringAck {
+  success: boolean
+  alreadyActive?: boolean
+  alreadyStopped?: boolean
+  othersActive?: boolean
+}
 
 /**
  * Response from getMatterAccessories IPC call
@@ -120,14 +189,18 @@ export interface MatterStateUpdate {
 }
 
 /**
- * Minimal representation of a Matter fabric
+ * Minimal representation of a Matter fabric.
+ *
+ * `fabricId` and `nodeId` are strings because Matter IDs are 64-bit and
+ * would lose precision as Number — they arrive from Homebridge core
+ * already stringified for safe IPC/JSON transport.
  */
 export interface MatterFabric {
   fabricIndex: number
   label?: string
   vendorId?: number
-  fabricId?: number
-  nodeId?: number
+  fabricId?: string
+  nodeId?: string
 }
 
 /**
@@ -174,6 +247,12 @@ export interface HomebridgeStatusMatterUpdate {
   serialNumber?: string
   commissioned?: boolean
   deviceCount?: number
+  /**
+   * When true, the Matter bridge node itself is not advertised but plugins
+   * may still publish external Matter accessories. Only set by Homebridge
+   * >= 2.0.3-beta.26 (see the `protocolExternalsOnly` feature flag).
+   */
+  externalsOnly?: boolean
 }
 
 // --- Network overview types ---

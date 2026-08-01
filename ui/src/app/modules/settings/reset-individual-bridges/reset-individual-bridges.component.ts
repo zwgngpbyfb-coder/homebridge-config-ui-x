@@ -5,6 +5,7 @@ import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap/modal'
 import { TranslatePipe, TranslateService } from '@ngx-translate/core'
 import { ToastrService } from 'ngx-toastr'
 
+import { AccessoryOverviewCacheService } from '@/app/core/caching/accessory-overview-cache.service'
 import { ApiService } from '@/app/core/communication/api.service'
 import { SettingsService } from '@/app/core/ui/settings.service'
 import { Pairing } from '@/app/modules/settings/settings.interfaces'
@@ -23,6 +24,7 @@ import { Pairing } from '@/app/modules/settings/settings.interfaces'
 export class ResetIndividualBridgesComponent implements OnInit {
   // Injected dependencies
   private $activeModal = inject(NgbActiveModal)
+  private $accessoryOverview = inject(AccessoryOverviewCacheService)
   private $api = inject(ApiService)
   private $router = inject(Router)
   private $settings = inject(SettingsService)
@@ -61,6 +63,7 @@ export class ResetIndividualBridgesComponent implements OnInit {
       await this.$api.delete('/server/pairings', {
         body: this.toDelete(),
       })
+      this.$accessoryOverview.invalidate()
       this.$activeModal.close()
       void this.$router.navigate(['/restart'], {
         queryParams: { restarting: true },
@@ -79,7 +82,8 @@ export class ResetIndividualBridgesComponent implements OnInit {
 
   private async loadPairings(): Promise<void> {
     try {
-      const pairings = (await this.$api.get('/server/pairings'))
+      const { pairings: rawPairings } = await this.$accessoryOverview.get<any, any, any>()
+      const pairings = rawPairings
         .filter((pairing: any) => !pairing._main)
         .sort((a: Pairing, b: Pairing) => a.name.localeCompare(b.name))
 

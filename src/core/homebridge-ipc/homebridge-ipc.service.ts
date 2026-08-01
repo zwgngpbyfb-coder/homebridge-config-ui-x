@@ -1,3 +1,4 @@
+/* global NodeJS */
 import type { ChildProcess } from 'node:child_process'
 
 import { EventEmitter } from 'node:events'
@@ -10,6 +11,10 @@ import { Logger } from '../logger/logger.service.js'
 @Injectable()
 export class HomebridgeIpcService extends EventEmitter {
   private homebridge: ChildProcess
+  // Tracks the active SIGKILL fallback timer so rapid restart() calls
+  // don't stack independent timers and don't pile new `once('close')`
+  // listeners onto the same ChildProcess.
+  private pendingShutdownTimer: NodeJS.Timeout | null = null
 
   private permittedEvents = [
     'childBridgeMetadataResponse',
@@ -31,6 +36,13 @@ export class HomebridgeIpcService extends EventEmitter {
    */
   public setHomebridgeProcess(process: ChildProcess) {
     this.homebridge = process
+    // Drop any stale pending-shutdown timer belonging to the previous
+    // process — otherwise the next restartHomebridge() call would be a
+    // no-op and the new process would never get SIGTERM.
+    if (this.pendingShutdownTimer) {
+      clearTimeout(this.pendingShutdownTimer)
+      this.pendingShutdownTimer = null
+    }
 
     this.homebridge.setMaxListeners(this.homebridge.getMaxListeners() + 2)
 
@@ -49,10 +61,14 @@ export class HomebridgeIpcService extends EventEmitter {
   }
 
   /**
-   * Set the current homebridge version
+   * Set the current homebridge version, and optionally the module path it was
+   * launched from so the UI can tell which install is really running
    */
-  public setHomebridgeVersion(version: string) {
+  public setHomebridgeVersion(version: string, modulePath?: string) {
     this.configService.homebridgeVersion = version
+    if (modulePath) {
+      this.configService.runningHomebridgeModulePath = modulePath
+    }
   }
 
   /**
@@ -75,7 +91,18 @@ export class HomebridgeIpcService extends EventEmitter {
 
       this.setMaxListeners(this.getMaxListeners() + 1)
       this.once(responseEvent, listener)
-      this.sendMessage(requestEvent)
+      try {
+        this.sendMessage(requestEvent)
+      } catch (e) {
+        // Without this cleanup the once-listener and timer would sit on
+        // the bus for 3 s and a later caller of `requestResponse` (or
+        // any handler that happened to emit `responseEvent` with stale
+        // data) would have its reply consumed by us instead.
+        clearTimeout(actionTimeout)
+        this.removeListener(responseEvent, listener)
+        this.setMaxListeners(this.getMaxListeners() - 1)
+        reject(e)
+      }
     })
   }
 
@@ -94,25 +121,43 @@ export class HomebridgeIpcService extends EventEmitter {
    * Restarts the main bridge process and any child bridges
    */
   public restartHomebridge(): void {
-    if (this.homebridge) {
-      this.logger.log('Sending SIGTERM to Homebridge...')
-
-      // Send SIGTERM command
-      this.homebridge.kill('SIGTERM')
-
-      // Prepare a timeout to send SIGKILL after 7 seconds if not shutdown before then
-      const shutdownTimeout = setTimeout(() => {
-        try {
-          this.logger.warn('Sending SIGKILL to Homebridge...')
-          this.homebridge.kill('SIGKILL')
-        } catch (e) {}
-      }, 7000)
-
-      // If homebridge ends before the timeout, clear the timeout
-      this.homebridge.once('close', () => {
-        clearTimeout(shutdownTimeout)
-      })
+    if (!this.homebridge) {
+      return
     }
+    // If a previous restart is still in flight, don't issue another
+    // SIGTERM + stack another SIGKILL timer + another `once('close')`
+    // listener — rapid clicks would otherwise trip MaxListenersExceeded
+    // warnings and slow the actual shutdown.
+    if (this.pendingShutdownTimer) {
+      return
+    }
+
+    this.logger.log('Sending SIGTERM to Homebridge...')
+    if (!this.homebridge.kill('SIGTERM')) {
+      this.logger.error('Failed to deliver SIGTERM to Homebridge — process may already be gone or kill() was refused.')
+    }
+
+    this.pendingShutdownTimer = setTimeout(() => {
+      try {
+        this.logger.warn('Sending SIGKILL to Homebridge...')
+        if (!this.homebridge.kill('SIGKILL')) {
+          this.logger.error('Failed to deliver SIGKILL to Homebridge — process may already be gone or kill() was refused.')
+          this.emit('serverStatusUpdate', { status: 'killFailed' })
+        }
+      } catch (e: any) {
+        this.logger.error(`Failed to deliver SIGKILL to Homebridge: ${e.message}.`)
+        this.emit('serverStatusUpdate', { status: 'killFailed' })
+      } finally {
+        this.pendingShutdownTimer = null
+      }
+    }, 7000)
+
+    this.homebridge.once('close', () => {
+      if (this.pendingShutdownTimer) {
+        clearTimeout(this.pendingShutdownTimer)
+        this.pendingShutdownTimer = null
+      }
+    })
   }
 
   /**
@@ -132,12 +177,23 @@ export class HomebridgeIpcService extends EventEmitter {
   }
 
   /**
-   * Send a SIGKILL to the homebridge process
+   * Send a SIGKILL to the homebridge process. Returns whether the signal
+   * was actually delivered — `kill()` returns false when the process has
+   * already exited or when the host refused delivery (no permission,
+   * wrong PID). Callers that chain into a self-kill (`postBackupRestore
+   * Restart`) need to bail out on `false` so they don't take the UI down
+   * while Homebridge keeps running on the old, pre-restore config.
    */
-  public async killHomebridge() {
-    if (this.homebridge) {
-      this.logger.log('Sending SIGKILL to Homebridge...')
-      this.homebridge.kill('SIGKILL')
+  public async killHomebridge(): Promise<boolean> {
+    if (!this.homebridge) {
+      return false
     }
+    this.logger.log('Sending SIGKILL to Homebridge...')
+    const delivered = this.homebridge.kill('SIGKILL')
+    if (!delivered) {
+      this.logger.error('Failed to deliver SIGKILL to Homebridge — process may already be gone or kill() was refused.')
+      this.emit('serverStatusUpdate', { status: 'killFailed' })
+    }
+    return delivered
   }
 }

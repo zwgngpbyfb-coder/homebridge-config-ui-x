@@ -1,4 +1,4 @@
-import { execSync } from 'node:child_process'
+import { execFileSync, execSync } from 'node:child_process'
 import { createWriteStream } from 'node:fs'
 import { arch } from 'node:os'
 import { resolve } from 'node:path'
@@ -7,6 +7,7 @@ import process from 'node:process'
 import axios from 'axios'
 import { pathExists, remove } from 'fs-extra/esm'
 
+import { RE_SERVICE_NAME } from '../../core/regex.constants.js'
 import { BasePlatform } from '../base-platform.js'
 
 export class Win32Installer extends BasePlatform {
@@ -15,6 +16,7 @@ export class Win32Installer extends BasePlatform {
    */
   public async install() {
     this.checkIsAdmin()
+    this.assertSafeServiceName()
     await this.hbService.portCheck()
     await this.hbService.storagePathCheck()
     await this.hbService.configCheck()
@@ -22,20 +24,35 @@ export class Win32Installer extends BasePlatform {
     // Download nssm.exe to help create the service
     const nssmPath: string = await this.downloadNssm()
 
-    // Commands to run
-    const installCmd = `"${nssmPath}" install ${this.hbService.serviceName} `
-      + `"${process.execPath}" "\""${this.hbService.selfPath}"\"" run -I -U "\""${this.hbService.storagePath}"\""`
-    const setUserDirCmd = `"${nssmPath}" set ${this.hbService.serviceName} AppEnvironmentExtra ":UIX_STORAGE_PATH=${this.hbService.storagePath}"`
+    // Argument arrays — execFileSync handles quoting per-arg so shell
+    // metacharacters in `storagePath` / `selfPath` cannot inject extra
+    // tokens into the command line.
+    const installArgs = [
+      'install',
+      this.hbService.serviceName,
+      process.execPath,
+      this.hbService.selfPath,
+      'run',
+      '-I',
+      '-U',
+      this.hbService.storagePath,
+    ]
+    const setUserDirArgs = [
+      'set',
+      this.hbService.serviceName,
+      'AppEnvironmentExtra',
+      `:UIX_STORAGE_PATH=${this.hbService.storagePath}`,
+    ]
 
     try {
-      execSync(installCmd)
-      execSync(setUserDirCmd)
+      execFileSync(nssmPath, installArgs)
+      execFileSync(nssmPath, setUserDirArgs)
       await this.configureFirewall()
       await this.start()
       await this.hbService.printPostInstallInstructions()
     } catch (e) {
       console.error(e.toString())
-      this.hbService.logger('ERROR: Failed Operation', 'fail')
+      this.hbService.logger.error('ERROR: Failed Operation')
     }
   }
 
@@ -44,16 +61,17 @@ export class Win32Installer extends BasePlatform {
    */
   public async uninstall() {
     this.checkIsAdmin()
+    this.assertSafeServiceName()
 
     // Stop existing service
     await this.stop()
 
     try {
-      execSync(`sc delete ${this.hbService.serviceName}`)
-      this.hbService.logger(`Removed ${this.hbService.serviceName} Service`, 'succeed')
+      execFileSync('sc', ['delete', this.hbService.serviceName])
+      this.hbService.logger.success(`Removed ${this.hbService.serviceName} Service`)
     } catch (e) {
       console.error(e.toString())
-      this.hbService.logger('ERROR: Failed Operation', 'fail')
+      this.hbService.logger.error('ERROR: Failed Operation')
     }
   }
 
@@ -62,13 +80,14 @@ export class Win32Installer extends BasePlatform {
    */
   public async start() {
     this.checkIsAdmin()
+    this.assertSafeServiceName()
 
     try {
-      this.hbService.logger(`Starting ${this.hbService.serviceName} Service...`)
-      execSync(`sc start ${this.hbService.serviceName}`)
-      this.hbService.logger(`${this.hbService.serviceName} Started`, 'succeed')
+      this.hbService.logger.log(`Starting ${this.hbService.serviceName} Service...`)
+      execFileSync('sc', ['start', this.hbService.serviceName])
+      this.hbService.logger.success(`${this.hbService.serviceName} Started`)
     } catch (e) {
-      this.hbService.logger(`Failed to start ${this.hbService.serviceName}`, 'fail')
+      this.hbService.logger.error(`Failed to start ${this.hbService.serviceName}`)
     }
   }
 
@@ -77,13 +96,14 @@ export class Win32Installer extends BasePlatform {
    */
   public async stop() {
     this.checkIsAdmin()
+    this.assertSafeServiceName()
 
     try {
-      this.hbService.logger(`Stopping ${this.hbService.serviceName} Service...`)
-      execSync(`sc stop ${this.hbService.serviceName}`)
-      this.hbService.logger(`${this.hbService.serviceName} Stopped`, 'succeed')
+      this.hbService.logger.log(`Stopping ${this.hbService.serviceName} Service...`)
+      execFileSync('sc', ['stop', this.hbService.serviceName])
+      this.hbService.logger.success(`${this.hbService.serviceName} Stopped`)
     } catch (e) {
-      this.hbService.logger(`Failed to stop ${this.hbService.serviceName}`, 'fail')
+      this.hbService.logger.error(`Failed to stop ${this.hbService.serviceName}`)
     }
   }
 
@@ -93,9 +113,12 @@ export class Win32Installer extends BasePlatform {
   public async restart() {
     this.checkIsAdmin()
     await this.stop()
-    setTimeout(async () => {
-      await this.start()
-    }, 4000)
+    // Await the delay then await start() so the outer promise reflects
+    // the real outcome. A fire-and-forget setTimeout would resolve
+    // before the service is back up and would swallow any start()
+    // failure as an unhandled rejection.
+    await new Promise(resolve => setTimeout(resolve, 4000))
+    await this.start()
   }
 
   /**
@@ -105,15 +128,15 @@ export class Win32Installer extends BasePlatform {
     this.checkIsAdmin()
 
     try {
-      execSync('npm rebuild --unsafe-perm', {
+      execSync('npm rebuild', {
         cwd: process.env.UIX_BASE_PATH,
         stdio: 'inherit',
       })
 
-      this.hbService.logger(`Rebuilt modules in ${process.env.UIX_BASE_PATH} for Node.js ${process.version}.`, 'succeed')
+      this.hbService.logger.success(`Rebuilt modules in ${process.env.UIX_BASE_PATH} for Node.js ${process.version}.`)
     } catch (e) {
       console.error(e.toString())
-      this.hbService.logger('ERROR: Failed Operation', 'fail')
+      this.hbService.logger.error('ERROR: Failed Operation')
     }
   }
 
@@ -121,8 +144,22 @@ export class Win32Installer extends BasePlatform {
    * Update Node.js
    */
   public async updateNodejs(job: { target: string, rebuild: boolean }) {
-    this.hbService.logger('ERROR: This command is not supported on Windows.', 'fail')
-    this.hbService.logger(`Please download Node.js v${job.target} from https://nodejs.org/en/download/ and install manually.`, 'fail')
+    this.hbService.logger.error('ERROR: This command is not supported on Windows.')
+    this.hbService.logger.error(`Please download Node.js v${job.target} from https://nodejs.org/en/download/ and install manually.`)
+  }
+
+  /**
+   * Defence-in-depth — re-run the `serviceName` regex at the start of each
+   * Win32Installer entry point. The CLI guards `--service-name` already, but
+   * the value also reaches `execFileSync('sc', [...serviceName])` here; if
+   * that upstream check is ever weakened we still refuse to pass an unsafe
+   * value to `sc`.
+   */
+  private assertSafeServiceName() {
+    if (!RE_SERVICE_NAME.test(this.hbService.serviceName)) {
+      this.hbService.logger.error(`ERROR: Refusing to run — invalid service name "${this.hbService.serviceName}".`)
+      process.exit(1)
+    }
   }
 
   /**
@@ -132,8 +169,8 @@ export class Win32Installer extends BasePlatform {
     try {
       execSync('fsutil dirty query %systemdrive% >nul')
     } catch (e) {
-      this.hbService.logger('ERROR: This command must be run as an Administrator', 'fail')
-      this.hbService.logger('Node.js command prompt shortcut -> Right Click -> Run as administrator', 'fail')
+      this.hbService.logger.error('ERROR: This command must be run as an Administrator')
+      this.hbService.logger.error('Node.js command prompt shortcut -> Right Click -> Run as administrator')
       process.exit(1)
     }
   }
@@ -153,7 +190,7 @@ export class Win32Installer extends BasePlatform {
 
     const nssmFile = createWriteStream(nssmPath)
 
-    this.hbService.logger(`Downloading NSSM from ${downloadUrl}`)
+    this.hbService.logger.log(`Downloading NSSM from ${downloadUrl}`)
 
     return new Promise((res, rej) => {
       axios({
@@ -172,7 +209,7 @@ export class Win32Installer extends BasePlatform {
           // Cleanup
           nssmFile.close()
           await remove(nssmPath)
-          this.hbService.logger(`Failed to download nssm: ${e.message}`, 'fail')
+          this.hbService.logger.error(`Failed to download nssm: ${e.message}`)
           process.exit(0)
         })
     })
@@ -197,8 +234,8 @@ export class Win32Installer extends BasePlatform {
     try {
       execSync(openFirewallCmd)
     } catch (e) {
-      this.hbService.logger('Failed to configure firewall rule for Homebridge.', 'warn')
-      this.hbService.logger(e)
+      this.hbService.logger.warn('Failed to configure firewall rule for Homebridge.')
+      this.hbService.logger.log(e)
     }
   }
 }

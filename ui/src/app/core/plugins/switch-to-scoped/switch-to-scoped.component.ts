@@ -14,6 +14,7 @@ import { IoNamespace, WsService } from '@/app/core/communication/ws.service'
 import { SWITCH_TO_SCOPED_MODAL_DATA } from '@/app/core/modal-data-tokens'
 import { RE_ANSI } from '@/app/core/regex.constants'
 import { SettingsService } from '@/app/core/ui/settings.service'
+import { hideXtermInputFromScreenReader } from '@/app/core/utilities/log.service'
 
 @Component({
   selector: 'app-switch-to-scoped',
@@ -55,8 +56,9 @@ export class SwitchToScopedComponent implements OnInit, OnDestroy {
   private fitAddon = new FitAddon()
   private webLinksAddon = new WebLinksAddon()
   private errorLog = ''
+  private xtermA11yDisposer: (() => void) | null = null
 
-  public readonly moreInfo = '<a href="https://github.com/homebridge/plugins/wiki/Scoped-Plugins" target="_blank"><i class="fa fa-external-link-alt primary-text"></i></a>'
+  public readonly moreInfo = '<a href="https://github.com/homebridge/plugins/wiki/Scoped-Plugins" target="_blank"><i class="fas fa-up-right-from-square primary-text"></i></a>'
   public readonly prefix = '<span class="font-monospace">@homebridge-plugins/</span>'
 
   public get isLightTerminalTheme(): boolean {
@@ -74,7 +76,12 @@ export class SwitchToScopedComponent implements OnInit, OnDestroy {
     this.io = this.$ws.connectToNamespace('plugins')
     this.termTarget = document.getElementById('plugin-output')!
     this.term.open(this.termTarget)
-    this.fitAddon.fit()
+    this.xtermA11yDisposer = hideXtermInputFromScreenReader(this.termTarget)
+    // Defer fit() to the next tick. The modal's host element can have
+    // zero size on the first tick after open, so calling fit() inline
+    // would size the terminal to 0×0 and the user sees a blank pane
+    // until the next resize event.
+    setTimeout(() => this.fitAddon.fit(), 0)
 
     this.io.socket.on('stdout', (data: string | Uint8Array) => {
       this.term.write(data)
@@ -157,6 +164,7 @@ export class SwitchToScopedComponent implements OnInit, OnDestroy {
 
   public ngOnDestroy(): void {
     this.io.end?.()
+    this.xtermA11yDisposer?.()
     this.term.dispose()
   }
 

@@ -1,9 +1,10 @@
 /* global NodeJS */
 import { inject, Injectable } from '@angular/core'
 import { JwtHelperService } from '@auth0/angular-jwt'
-import { firstValueFrom } from 'rxjs'
+import { firstValueFrom, Subject } from 'rxjs'
 
 import { UserInterface } from '@/app/core/auth/auth.interfaces'
+import { TokenCacheService } from '@/app/core/auth/token-cache.service'
 import { ApiService } from '@/app/core/communication/api.service'
 import { NotificationService } from '@/app/core/communication/notification.service'
 import { SettingsService } from '@/app/core/ui/settings.service'
@@ -17,20 +18,34 @@ export class AuthService {
   private $jwtHelper = inject(JwtHelperService)
   private $notification = inject(NotificationService)
   private $settings = inject(SettingsService)
+  private $tokenCache = inject(TokenCacheService)
 
   public token: string | null = null
   public user: UserInterface = {} as UserInterface
+  // Emits after refreshSession() persists a rotated token so downstream
+  // consumers (e.g. WsService) can update long-lived state that captured
+  // the previous token at construction time.
+  public readonly tokenRotated = new Subject<void>()
+  // Resolves once the constructor's loadToken() finishes — guards that
+  // check isLoggedIn() at startup must await this so they don't see the
+  // pre-load empty state on a fast first navigation.
+  public readonly tokenReady: Promise<void>
   private logoutTimer!: NodeJS.Timeout
   private lastRefreshTime: number = Date.now()
   private isRefreshing: boolean = false
 
   constructor() {
     // Load the token (if present) from local storage on page init
-    void this.loadToken()
+    this.tokenReady = this.loadToken()
   }
 
   public async login(form: { username: string, password: string, ota?: string }) {
-    const resp = await this.$api.post('/auth/login', form)
+    // withCredentials lets the browser store the hb-session cookie the
+    // server sets on this response. Same-origin requests do this anyway,
+    // but the dev server (:4200 → :8581) is cross-origin, where the
+    // Set-Cookie header is silently ignored without it — leaving the
+    // custom plugin UI iframe to 401 against /api/plugins/settings-ui/*.
+    const resp = await this.$api.post('/auth/login', form, { withCredentials: true })
     if (!this.validateToken(resp.access_token)) {
       throw new Error('Invalid username or password.')
     }
@@ -39,7 +54,8 @@ export class AuthService {
   }
 
   public async noauth() {
-    const resp = await this.$api.post('/auth/noauth', {})
+    // withCredentials: see login() — required for the hb-session cookie
+    const resp = await this.$api.post('/auth/noauth', {}, { withCredentials: true })
     if (!this.validateToken(resp.access_token)) {
       throw new Error('Invalid username or password.')
     } else {
@@ -61,8 +77,32 @@ export class AuthService {
       await firstValueFrom(this.$settings.onSettingsLoaded)
     }
     const token = window.localStorage.getItem(environment.jwt.tokenKey)
-    if (token) {
-      this.validateToken(token)
+    if (!token) {
+      return
+    }
+    // On bootstrap an expired stored token must not call logout() — that
+    // triggers a full page reload while the app is still booting and
+    // wipes any in-flight init work. Clear it quietly and let the route
+    // guards send the user to /login.
+    if (this.$jwtHelper.isTokenExpired(token, this.$settings.serverTimeOffset)) {
+      window.localStorage.removeItem(environment.jwt.tokenKey)
+      this.token = null
+      return
+    }
+    this.validateToken(token)
+
+    // CookieAuthGuard on /api/plugins/settings-ui/* requires an HttpOnly
+    // hb-session cookie that is only set on login/refresh/noauth. A Bearer
+    // token restored from localStorage after upgrading mid-session (or any
+    // bootstrap without a prior login in this browser) leaves custom plugin
+    // UIs returning 401 until the user re-logs in (#2893). Mint the cookie
+    // here via refresh; best-effort so a failed refresh never blocks boot.
+    if (this.$settings.formAuth !== false && this.token) {
+      try {
+        await this.refreshSession('hb-session-bootstrap')
+      } catch (err) {
+        console.warn('Failed to mint hb-session cookie on bootstrap:', err)
+      }
     }
   }
 
@@ -122,20 +162,40 @@ export class AuthService {
   private setLogoutTimer() {
     clearTimeout(this.logoutTimer)
     if (this.token && !this.$jwtHelper.isTokenExpired(this.token, this.$settings.serverTimeOffset)) {
-      // Use sessionTimeout as inactivity timeout
-      const inactivityTimeout = this.$settings.sessionTimeout * 1000 // Convert to milliseconds
-
-      // Set timeout only accepts a 32bit integer, if the number is larger than this, do not time out
-      if (inactivityTimeout <= 2147483647) {
-        this.logoutTimer = setTimeout(async () => {
-          if (this.$settings.formAuth === false) {
-            await this.noauth()
-            window.location.reload()
-          } else {
-            this.logout()
-          }
-        }, inactivityTimeout)
+      // setTimeout accepts a signed 32-bit ms count (max ≈ 24.8 days).
+      // sessionTimeout is admin-configurable seconds; values that produce
+      // a larger ms count silently never timeout — and silently is the
+      // problem. Clamp to the 32-bit ceiling so the timer always arms,
+      // and log a warning so the admin understands the effective max.
+      const TIMER_MAX_MS = 2147483647
+      const requested = this.$settings.sessionTimeout * 1000
+      const inactivityTimeout = Math.min(requested, TIMER_MAX_MS)
+      if (requested > TIMER_MAX_MS) {
+        console.warn(`Inactivity timeout ${this.$settings.sessionTimeout}s exceeds the browser setTimeout limit; clamped to ~24.8 days.`)
       }
+      this.logoutTimer = setTimeout(async () => {
+        if (this.$settings.formAuth === false) {
+          // Guard the auto-reload with a per-session budget so a recurring
+          // failure (network down, server bouncing) can't trap the tab in
+          // an endless reload loop.
+          const COUNTER_KEY = 'uix.noauthReloadCount'
+          const RELOAD_BUDGET = 3
+          const count = Number(window.sessionStorage.getItem(COUNTER_KEY) ?? '0') + 1
+          if (count > RELOAD_BUDGET) {
+            console.warn('Skipping noauth re-login reload — retry budget exhausted this session.')
+            return
+          }
+          try {
+            await this.noauth()
+            window.sessionStorage.setItem(COUNTER_KEY, String(count))
+            window.location.reload()
+          } catch (e) {
+            console.warn('noauth re-login failed:', e)
+          }
+        } else {
+          this.logout()
+        }
+      }, inactivityTimeout)
     }
   }
 
@@ -161,7 +221,7 @@ export class AuthService {
     // Only refresh if we're past the threshold since last refresh
     if (timeSinceLastRefresh > refreshThreshold) {
       try {
-        await this.refreshSession()
+        await this.refreshSession('session-extension')
       } catch (err) {
         console.error('Failed to refresh session:', err)
         // On error, the user will be logged out when the timer expires
@@ -171,8 +231,9 @@ export class AuthService {
 
   /**
    * Refresh the current session by getting a new token
+   * @param reason - optional allowlisted reason for distinct server log lines
    */
-  public async refreshSession() {
+  public async refreshSession(reason?: 'hb-session-bootstrap' | 'admin-guard' | 'session-extension' | 'profile-update') {
     if (this.isRefreshing) {
       return
     }
@@ -180,14 +241,26 @@ export class AuthService {
     this.isRefreshing = true
 
     try {
-      const resp = await this.$api.post('/auth/refresh', {})
+      // withCredentials: see login() — required for the hb-session cookie
+      const resp = await this.$api.post('/auth/refresh', reason ? { reason } : {}, { withCredentials: true })
       if (resp.access_token) {
-        this.token = resp.access_token
+        // Persist the new token in storage and invalidate the read-through
+        // cache used by AuthHelperService so the next read sees the new
+        // value, not the previous one.
         window.localStorage.setItem(environment.jwt.tokenKey, resp.access_token)
+        this.$tokenCache.invalidateCache()
+        // Re-run validateToken so this.user is re-decoded from the new
+        // payload. Otherwise admin demotion / OTP-legacy state would
+        // persist in memory until full reload. validateToken also resets
+        // the logout timer.
+        if (!this.validateToken(resp.access_token)) {
+          throw new Error('Refreshed access token failed validation')
+        }
         // Update the last refresh timestamp
         this.lastRefreshTime = Date.now()
-        // Reset the logout timer with the new session timeout
-        this.setLogoutTimer()
+        // Notify long-lived consumers (e.g. WsService) so they can rotate
+        // the new token onto already-open sockets / connections.
+        this.tokenRotated.next()
       }
     } finally {
       this.isRefreshing = false

@@ -1,5 +1,6 @@
 import { NgOptimizedImage } from '@angular/common'
-import { ChangeDetectionStrategy, Component, inject, OnInit, signal } from '@angular/core'
+import { ChangeDetectionStrategy, Component, DestroyRef, inject, OnInit, signal } from '@angular/core'
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop'
 import { AbstractControl, FormControl, FormGroup, FormsModule, ReactiveFormsModule, Validators } from '@angular/forms'
 import { Title } from '@angular/platform-browser'
 import { TranslatePipe, TranslateService } from '@ngx-translate/core'
@@ -11,6 +12,7 @@ import { ApiService } from '@/app/core/communication/api.service'
 import { IoNamespace, WsService } from '@/app/core/communication/ws.service'
 import { RE_ANSI_FULL, RE_NEWLINE, RE_SPINNER } from '@/app/core/regex.constants'
 import { SettingsService } from '@/app/core/ui/settings.service'
+import { HttpErrorService } from '@/app/core/utilities/http-error.service'
 import { environment } from '@/environments/environment'
 
 @Component({
@@ -29,11 +31,13 @@ export class SetupWizardComponent implements OnInit {
   // Injected dependencies
   private $api = inject(ApiService)
   private $auth = inject(AuthService)
+  private $errors = inject(HttpErrorService)
   private $settings = inject(SettingsService)
   private $title = inject(Title)
   private $toastr = inject(ToastrService)
   private $translate = inject(TranslateService)
   private $ws = inject(WsService)
+  private destroyRef = inject(DestroyRef)
 
   // Signals
   public readonly step = signal<'welcome' | 'create-account' | 'setup-complete' | 'restore-backup' | 'restoring' | 'restarting' | 'restore-complete'>('welcome')
@@ -96,14 +100,33 @@ export class SetupWizardComponent implements OnInit {
       this.loading.set(false)
       this.progress.set(50)
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
     }
   }
 
   public handleRestoreFileInput(event: Event): void {
     const files = (event.target as HTMLInputElement).files
     if (files?.length) {
-      this.selectedFile.set(files[0])
+      const file = files[0]
+      // Reject up front if the picked archive is larger than the
+      // server-side multipart limit — otherwise the user sits through
+      // a long upload that the backend tar-extract endpoint will
+      // refuse anyway. Matches the size hint that the other restore
+      // modals already show next to their file picker.
+      if (file.size > globalThis.backup.maxBackupSize) {
+        ;(event.target as HTMLInputElement).value = ''
+        this.selectedFile.set(undefined)
+        this.progress.set(20)
+        this.$toastr.error(
+          this.$translate.instant('backup.backup_exceeds_max_size', {
+            maxBackupSizeText: globalThis.backup.maxBackupSizeText,
+            size: `${(file.size / (1024 * 1024)).toFixed(1)}MB`,
+          }),
+          this.$translate.instant('toast.title_error'),
+        )
+        return
+      }
+      this.selectedFile.set(file)
       this.progress.set(40)
     } else {
       this.selectedFile.set(undefined)
@@ -204,24 +227,26 @@ export class SetupWizardComponent implements OnInit {
       await new Promise(resolve => setTimeout(resolve, 3000))
       this.progress.set(99)
 
-      const sub = interval(1000).subscribe(async () => {
-        try {
-          await this.$api.get('/auth/settings')
-          sub.unsubscribe()
-          this.progress.set(100)
-          this.restoreUploading.set(false)
-          this.step.set('restore-complete')
-        } catch {
-          // not up yet
-        }
-      })
+      const sub = interval(1000)
+        .pipe(takeUntilDestroyed(this.destroyRef))
+        .subscribe(async () => {
+          try {
+            await this.$api.get('/auth/settings')
+            sub.unsubscribe()
+            this.progress.set(100)
+            this.restoreUploading.set(false)
+            this.step.set('restore-complete')
+          } catch {
+            // not up yet
+          }
+        })
     } catch (error: any) {
       console.error(error)
       this.restoreUploading.set(false)
       this.restoreFailed.set(true)
       this.progress.set(20)
       this.step.set('restore-backup')
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
     } finally {
       if (this.io) {
         this.io.end?.()
@@ -241,13 +266,18 @@ export class SetupWizardComponent implements OnInit {
   }
 
   private matchPassword(AC: AbstractControl) {
+    const passwordConfirmCtrl = AC.get('passwordConfirm')!
     const password = AC.get('password')!.value
-    const passwordConfirm = AC.get('passwordConfirm')!.value
+    const passwordConfirm = passwordConfirmCtrl.value
+    // Preserve any other validator errors already on passwordConfirm
+    // (e.g. `required`) and only flip our `matchPassword` key on/off.
+    const otherErrors = { ...(passwordConfirmCtrl.errors ?? {}) }
+    delete otherErrors.matchPassword
     if (password !== passwordConfirm) {
-      AC.get('passwordConfirm')!.setErrors({ matchPassword: true })
+      passwordConfirmCtrl.setErrors({ ...otherErrors, matchPassword: true })
       return { matchPassword: true }
-    } else {
-      return null
     }
+    passwordConfirmCtrl.setErrors(Object.keys(otherErrors).length ? otherErrors : null)
+    return null
   }
 }

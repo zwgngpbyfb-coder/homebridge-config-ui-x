@@ -21,6 +21,12 @@ export const adminGuard: CanActivateFn = async (_next, state) => {
     await firstValueFrom($settings.onSettingsLoaded)
   }
 
+  // Wait for bootstrap loadToken() (hb-session mint + in-memory token)
+  // before the admin refresh below. Without this, a concurrent
+  // refreshSession() during bootstrap hits isRefreshing and no-ops,
+  // skipping the admin-demotion check on cold load.
+  await $auth.tokenReady
+
   // If not using form auth, get a token automatically
   if ($settings.formAuth === false) {
     await $auth.noauth()
@@ -35,8 +41,17 @@ export const adminGuard: CanActivateFn = async (_next, state) => {
     return false
   }
 
-  // Refresh token if needed on navigation
-  await $auth.checkAndRefreshIfNeeded()
+  // Force a server roundtrip so admin-demoted users lose UI access within one
+  // navigation instead of waiting for the JWT to expire. The backend rejects
+  // /auth/refresh when the user's admin flag has changed; refreshSession()
+  // then logs the user out via the rejection path.
+  try {
+    await $auth.refreshSession('admin-guard')
+  } catch {
+    window.sessionStorage.setItem('target_route', state.url)
+    await $router.navigate(['/login'])
+    return false
+  }
 
   // Check if user is admin
   if ($auth.user?.admin) {

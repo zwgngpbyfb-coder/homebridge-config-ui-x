@@ -4,16 +4,17 @@ import type { FastifyReply } from 'fastify'
 import type { HomebridgePlugin } from '../plugins/plugins.interfaces.js'
 
 import { EventEmitter } from 'node:events'
-import { constants, createReadStream, statSync } from 'node:fs'
-import { access, lstat, mkdtemp, readdir, realpath } from 'node:fs/promises'
+import { constants, createReadStream, createWriteStream, statSync } from 'node:fs'
+import { access, lstat, mkdir, mkdtemp, readdir, realpath } from 'node:fs/promises'
 import { platform, tmpdir } from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import process from 'node:process'
 import { pipeline } from 'node:stream'
 import { promisify } from 'node:util'
 
 import {
   BadRequestException,
+  ConflictException,
   Inject,
   Injectable,
   InternalServerErrorException,
@@ -24,11 +25,12 @@ import { cyan, green, red, yellow } from 'bash-color'
 import dayjs from 'dayjs'
 import { copy, ensureDir, pathExists, readJson, remove, writeJson } from 'fs-extra/esm'
 import { networkInterfaces } from 'systeminformation'
-import { create, extract } from 'tar'
-import { Extract } from 'unzipper'
+import { create, extract, ReadEntry } from 'tar'
+import { Parse } from 'unzipper'
 
 import { HomebridgeConfig } from '../../core/config/config.interfaces.js'
 import { ConfigService } from '../../core/config/config.service.js'
+import { JsonFileStoreService } from '../../core/fs/json-file-store.service.js'
 import { HomebridgeIpcService } from '../../core/homebridge-ipc/homebridge-ipc.service.js'
 import { Logger } from '../../core/logger/logger.service.js'
 import { RE_BACKUP_FILENAME, RE_BACKUP_ID, RE_COLON } from '../../core/regex.constants.js'
@@ -36,6 +38,11 @@ import { SchedulerService } from '../../core/scheduler/scheduler.service.js'
 import { PluginsService } from '../plugins/plugins.service.js'
 
 const pump = promisify(pipeline)
+
+// Sentinel value placed in `restoreDirectory` between the moment an upload
+// reserves the slot and the moment the temp dir is actually created. Lets
+// concurrent requests detect a pending upload before `mkdtemp` resolves.
+const RESTORE_PENDING = '__pending__'
 
 @Injectable()
 export class BackupService {
@@ -47,14 +54,135 @@ export class BackupService {
     @Inject(SchedulerService) private readonly schedulerService: SchedulerService,
     @Inject(HomebridgeIpcService) private readonly homebridgeIpcService: HomebridgeIpcService,
     @Inject(Logger) private readonly logger: Logger,
+    @Inject(JsonFileStoreService) private readonly jsonStore: JsonFileStoreService,
   ) {
     this.scheduleInstanceBackups()
+  }
+
+  /**
+   * Tar `extract` filter that skips absolute paths, `..` segments, symlink
+   * and hardlink entries, and device/FIFO entries. Pairs with
+   * `strict: true, preservePaths: false` to keep crafted backups from
+   * writing outside the temp restore dir or diverting a later `copy`
+   * through a link onto the host.
+   */
+  private readonly tarSafeFilter = (path: string, entry: ReadEntry | import('node:fs').Stats): boolean => {
+    const type = (entry as ReadEntry).type
+    if (
+      type === 'SymbolicLink'
+      || type === 'Link'
+      || type === 'CharacterDevice'
+      || type === 'BlockDevice'
+      || type === 'FIFO'
+    ) {
+      return false
+    }
+    if (path.startsWith('/') || path.startsWith('..') || path.includes(`..${sep}`) || path.includes('../')) {
+      return false
+    }
+    return true
+  }
+
+  /**
+   * Stream-based zip extractor with per-entry path validation. Rejects any
+   * entry whose resolved path escapes the destination directory (Zip Slip,
+   * CVE-2024-22363 / CVE-2024-43374).
+   */
+  private async extractZipSafely(source: import('node:stream').Readable, destDir: string): Promise<void> {
+    const normalisedDest = resolve(destDir)
+    return new Promise<void>((res, rej) => {
+      let pending = 1
+      let aborted = false
+      let firstError: Error | undefined
+
+      const done = (err?: Error) => {
+        if (err && !firstError) {
+          firstError = err
+          aborted = true
+        }
+        pending--
+        if (pending === 0) {
+          firstError ? rej(firstError) : res()
+        }
+      }
+
+      source.pipe(Parse())
+        .on('entry', (entry: any) => {
+          if (aborted) {
+            entry.autodrain()
+            return
+          }
+          const entryPath = resolve(normalisedDest, entry.path)
+          const rel = relative(normalisedDest, entryPath)
+          if (rel.startsWith('..') || isAbsolute(rel)) {
+            entry.autodrain()
+            done(new Error(`Zip entry escapes destination: ${entry.path}`))
+            return
+          }
+          if (entry.type === 'Directory') {
+            pending++
+            mkdir(entryPath, { recursive: true })
+              .then(() => done())
+              .catch(done)
+            entry.autodrain()
+            return
+          }
+          pending++
+          mkdir(dirname(entryPath), { recursive: true })
+            .then(() => {
+              entry.pipe(createWriteStream(entryPath))
+                .on('finish', () => done())
+                .on('error', done)
+            })
+            .catch(done)
+        })
+        .on('error', done)
+        .on('close', () => done())
+    })
+  }
+
+  /**
+   * Atomic check-and-set for the singleton restore slot. If another restore
+   * already holds it (or is mid-upload), throw `ConflictException`. The set
+   * happens synchronously before any `await`, so two concurrent uploads
+   * cannot both pass this gate.
+   */
+  private reserveRestoreSlot(): void {
+    if (this.restoreDirectory !== undefined) {
+      throw new ConflictException('Another restore is already pending. Trigger or cancel it first.')
+    }
+    this.restoreDirectory = RESTORE_PENDING
+  }
+
+  /**
+   * Defence-in-depth — walk an extracted archive and refuse to proceed if any
+   * entry is a symbolic link. `tarSafeFilter` and `extractZipSafely` already
+   * block symlink entries; this catches anything that slipped through.
+   */
+  private async assertNoSymlinks(dir: string): Promise<void> {
+    const entries = await readdir(dir, { withFileTypes: true })
+    for (const entry of entries) {
+      const entryPath = join(dir, entry.name)
+      const stats = await lstat(entryPath)
+      if (stats.isSymbolicLink()) {
+        throw new Error(`Archive contains symlink at ${entryPath} — refusing to restore.`)
+      }
+      if (entry.isDirectory()) {
+        await this.assertNoSymlinks(entryPath)
+      }
+    }
   }
 
   /**
    * Schedule the job to create an instance backup at recurring intervals
    */
   public scheduleInstanceBackups() {
+    // Always cancel any existing job first so this method is safe to
+    // call from a runtime toggle. Without this, toggling
+    // scheduledBackupDisable to true at runtime would leave the
+    // previously scheduled job firing until the next UI restart.
+    this.schedulerService.cancelJob('instance-backup')
+
     if (this.configService.ui.scheduledBackupDisable === true) {
       this.logger.debug('Scheduled backups disabled.')
       return
@@ -66,9 +194,20 @@ export class BackupService {
     scheduleRule.second = Math.floor(Math.random() * 59)
 
     this.schedulerService.scheduleJob('instance-backup', scheduleRule, () => {
-      this.logger.log('Running scheduled instance backup...')
-      this.runScheduledBackupJob()
+      this.logger.debug('Running scheduled instance backup...')
+      this.runScheduledBackupJob().catch((e) => {
+        this.logger.error(`Scheduled instance backup failed as ${e?.message || e}.`)
+      })
     })
+  }
+
+  /**
+   * Re-register the scheduled-backup job — call after the
+   * `scheduledBackupDisable` flag is mutated at runtime so the schedule
+   * reflects the new setting without waiting for a UI restart.
+   */
+  public refreshBackupSchedule() {
+    this.scheduleInstanceBackups()
   }
 
   /**
@@ -81,7 +220,7 @@ export class BackupService {
     const backupFileName = `homebridge-backup-${instanceId}.${Date.now().toString()}.tar.gz`
     const backupPath = resolve(backupDir, backupFileName)
 
-    this.logger.log(`Creating temporary backup archive at ${backupPath}.`)
+    this.logger.debug(`Creating temporary backup archive at ${backupPath}.`)
 
     try {
       // Resolve the real path of the storage directory (in case it's a symbolic link)
@@ -284,7 +423,7 @@ export class BackupService {
           if (a.id > b.id) {
             return -1
           } else if (a.id < b.id) {
-            return -2
+            return 1
           } else {
             return 0
           }
@@ -361,18 +500,27 @@ export class BackupService {
       throw new NotFoundException()
     }
 
-    // Clear restore directory
-    this.restoreDirectory = undefined
+    // Reserve the singleton restore slot synchronously — concurrent uploads
+    // must lose the race and 409.
+    this.reserveRestoreSlot()
 
-    // Prepare a temp working directory
-    const restoreDir = await mkdtemp(join(tmpdir(), 'homebridge-backup-'))
+    try {
+      // Prepare a temp working directory
+      const restoreDir = await mkdtemp(join(tmpdir(), 'homebridge-backup-'))
 
-    // Pipe the data to the temp directory
-    await pump(createReadStream(backupPath), extract({
-      cwd: restoreDir,
-    }))
+      // Pipe the data to the temp directory
+      await pump(createReadStream(backupPath), extract({
+        cwd: restoreDir,
+        strict: true,
+        preservePaths: false,
+        filter: this.tarSafeFilter,
+      }))
 
-    this.restoreDirectory = restoreDir
+      this.restoreDirectory = restoreDir
+    } catch (err) {
+      this.restoreDirectory = undefined
+      throw err
+    }
   }
 
   /**
@@ -426,26 +574,38 @@ export class BackupService {
    * File upload handler
    */
   async uploadBackupRestore(data: MultipartFile) {
-    // Clear restore directory
-    this.restoreDirectory = undefined
+    // Reserve the singleton restore slot before any await so a concurrent
+    // upload loses the race and 409s.
+    this.reserveRestoreSlot()
 
-    // Prepare a temp working directory
-    const backupDir = await mkdtemp(join(tmpdir(), 'homebridge-backup-'))
+    try {
+      // Prepare a temp working directory
+      const backupDir = await mkdtemp(join(tmpdir(), 'homebridge-backup-'))
 
-    // Pipe the data to the temp directory
-    await pump(data.file, extract({
-      cwd: backupDir,
-    }))
+      // Pipe the data to the temp directory
+      await pump(data.file, extract({
+        cwd: backupDir,
+        strict: true,
+        preservePaths: false,
+        filter: this.tarSafeFilter,
+      }))
 
-    this.restoreDirectory = backupDir
+      this.restoreDirectory = backupDir
+    } catch (err) {
+      this.restoreDirectory = undefined
+      throw err
+    }
   }
 
   /**
-   * Removes the temporary directory used for the restore
+   * Removes the temporary directory used for the restore and releases the
+   * singleton restore slot so a subsequent upload can succeed.
    */
   async removeRestoreDirectory() {
-    if (this.restoreDirectory) {
-      return await remove(this.restoreDirectory)
+    const dir = this.restoreDirectory
+    this.restoreDirectory = undefined
+    if (dir && dir !== RESTORE_PENDING) {
+      return await remove(dir)
     }
   }
 
@@ -453,7 +613,11 @@ export class BackupService {
    * Do an offline restore
    */
   async triggerHeadlessRestore() {
-    if (!await pathExists(this.restoreDirectory)) {
+    if (
+      !this.restoreDirectory
+      || this.restoreDirectory === RESTORE_PENDING
+      || !await pathExists(this.restoreDirectory)
+    ) {
       throw new BadRequestException('No backup file uploaded')
     }
 
@@ -475,7 +639,7 @@ export class BackupService {
    * Restores the uploaded backup
    */
   async restoreFromBackup(client: EventEmitter, autoRestart = false) {
-    if (!this.restoreDirectory) {
+    if (!this.restoreDirectory || this.restoreDirectory === RESTORE_PENDING) {
       throw new BadRequestException()
     }
 
@@ -495,6 +659,17 @@ export class BackupService {
     if (!await pathExists(resolve(this.restoreDirectory, 'storage'))) {
       await this.removeRestoreDirectory()
       throw new Error('Uploaded file is not a valid Homebridge Backup Archive.')
+    }
+
+    // Reject the whole archive up front if any extracted entry is a symlink.
+    // tarSafeFilter already blocks symlink *entries* during extraction; this
+    // catches anything that slipped through (e.g. fs-extra dereferencing a
+    // dir entry whose contents are symlinks).
+    try {
+      await this.assertNoSymlinks(this.restoreDirectory)
+    } catch (err) {
+      await this.removeRestoreDirectory()
+      throw err
     }
 
     // Load info.json
@@ -599,8 +774,9 @@ export class BackupService {
       })
     }
 
-    // Save the config
-    await writeJson(this.configService.configPath, restoredConfig, { spaces: 4 })
+    // Save the config (atomic write under the JSON store lock so a
+    // crash mid-write doesn't leave config.json half-truncated).
+    await this.jsonStore.write(this.configService.configPath, restoredConfig)
 
     // Remove temp files
     await this.removeRestoreDirectory()
@@ -622,27 +798,32 @@ export class BackupService {
    * Upload a .hbfx backup file
    */
   async uploadHbfxRestore(data: MultipartFile) {
-    // Clear restore directory
-    this.restoreDirectory = undefined
+    // Reserve the singleton restore slot before any await so a concurrent
+    // upload loses the race and 409s.
+    this.reserveRestoreSlot()
 
-    // Prepare a temp working directory
-    const backupDir = await mkdtemp(join(tmpdir(), 'homebridge-backup-'))
+    try {
+      // Prepare a temp working directory
+      const backupDir = await mkdtemp(join(tmpdir(), 'homebridge-backup-'))
 
-    this.logger.log(`Extracting .hbfx file to ${backupDir}.`)
+      this.logger.log(`Extracting .hbfx file to ${backupDir}.`)
 
-    // Pipe the data to the temp directory
-    await pump(data.file, Extract({
-      path: backupDir,
-    }))
+      // Pipe the data through a path-validating extractor so a crafted .hbfx
+      // can't write outside backupDir (Zip Slip).
+      await this.extractZipSafely(data.file, backupDir)
 
-    this.restoreDirectory = backupDir
+      this.restoreDirectory = backupDir
+    } catch (err) {
+      this.restoreDirectory = undefined
+      throw err
+    }
   }
 
   /**
    * Restore .hbfx backup file
    */
   async restoreHbfxBackup(client: EventEmitter) {
-    if (!this.restoreDirectory) {
+    if (!this.restoreDirectory || this.restoreDirectory === RESTORE_PENDING) {
       throw new BadRequestException()
     }
 
@@ -656,6 +837,15 @@ export class BackupService {
     if (!await pathExists(resolve(this.restoreDirectory, 'etc', 'config.json'))) {
       await this.removeRestoreDirectory()
       throw new Error('Uploaded file is not a valid HBFX Backup Archive.')
+    }
+
+    // Defence-in-depth — reject the archive if any extracted entry is a
+    // symlink.
+    try {
+      await this.assertNoSymlinks(this.restoreDirectory)
+    } catch (err) {
+      await this.removeRestoreDirectory()
+      throw err
     }
 
     // Load package.json
@@ -768,8 +958,8 @@ export class BackupService {
       platform: 'config',
     })
 
-    // Save the config
-    await writeJson(this.configService.configPath, targetConfig, { spaces: 4 })
+    // Save the config (atomic write under the JSON store lock).
+    await this.jsonStore.write(this.configService.configPath, targetConfig)
 
     // Remove temp files
     await this.removeRestoreDirectory()
@@ -786,9 +976,17 @@ export class BackupService {
    * Send SIGKILL to Homebridge to prevent accessory cache being re-generated on shutdown
    */
   postBackupRestoreRestart() {
-    setTimeout(() => {
-      // Kill homebridge
-      this.homebridgeIpcService.killHomebridge()
+    setTimeout(async () => {
+      // Kill homebridge first. If `kill()` returns false the signal
+      // didn't land — Homebridge is still running. Self-killing the
+      // UI from that state would leave Homebridge alive on the OLD
+      // pre-restore config and the service supervisor would bring the
+      // UI back up to a mismatched setup.
+      const delivered = await this.homebridgeIpcService.killHomebridge()
+      if (!delivered) {
+        this.logger.error('Skipping UI self-kill: Homebridge SIGKILL was not delivered.')
+        return
+      }
 
       // Kill self
       setTimeout(() => {

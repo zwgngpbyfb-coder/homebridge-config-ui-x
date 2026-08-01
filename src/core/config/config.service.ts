@@ -8,15 +8,13 @@ import { stat } from 'node:fs/promises'
 import { homedir, platform, totalmem } from 'node:os'
 import { resolve } from 'node:path'
 import process from 'node:process'
+import { isDeepStrictEqual } from 'node:util'
 
 import { Injectable } from '@nestjs/common'
 import { pathExists, pathExistsSync, readJson, readJSONSync, readJsonSync, writeJsonSync } from 'fs-extra/esm'
-import _ from 'lodash'
 import { satisfies } from 'semver'
 
 import { FEATURE_FLAGS } from '../feature-flags/feature-flags.registry.js'
-
-const { isEqual } = _
 
 @Injectable()
 export class ConfigService {
@@ -35,8 +33,12 @@ export class ConfigService {
   public homebridgeInsecureMode = Boolean(process.env.UIX_INSECURE_MODE === '1')
   public homebridgeVersion: string
 
+  // The module path of the Homebridge install hb-service launched, sent over
+  // IPC at startup — only set when running under hb-service
+  public runningHomebridgeModulePath: string
+
   // Server env
-  public minimumNodeVersion = '20.19.0'
+  public minimumNodeVersion = '22.12.0'
   public runningInDocker = Boolean(process.env.HOMEBRIDGE_CONFIG_UI === '1')
   public runningInSynologyPackage = Boolean(process.env.HOMEBRIDGE_SYNOLOGY_PACKAGE === '1')
   public runningInPackageMode = Boolean(process.env.HOMEBRIDGE_APT_PACKAGE === '1')
@@ -219,6 +221,7 @@ export class ConfigService {
         plugins: {
           hideUpdatesFor: this.ui.plugins?.hideUpdatesFor || [],
           showBetasFor: this.ui.plugins?.showBetasFor || [],
+          hideChildBridgeSetupFor: this.ui.plugins?.hideChildBridgeSetupFor || [],
         },
         nodeUpdatePolicy: this.ui.nodeUpdatePolicy || 'all',
         homebridgeUpdatePolicy: this.ui.homebridgeUpdatePolicy || 'all',
@@ -264,7 +267,7 @@ export class ConfigService {
     }
 
     // If the ui or bridge config has changed, a restart is required
-    return !(isEqual(this.ui, this.uiFreeze) && isEqual(this.homebridgeConfig.bridge, this.bridgeFreeze))
+    return !(isDeepStrictEqual(this.ui, this.uiFreeze) && isDeepStrictEqual(this.homebridgeConfig.bridge, this.bridgeFreeze))
   }
 
   /**
@@ -434,7 +437,7 @@ export class ConfigService {
     FEATURE_FLAGS.forEach((flag) => {
       try {
         // Use semver to check if the current version satisfies the minimum version
-        featureFlags[flag.key] = satisfies(this.homebridgeVersion, flag.range)
+        featureFlags[flag.key] = satisfies(this.homebridgeVersion, flag.range, { includePrerelease: true })
       } catch (error) {
         // If there's an error parsing the version, disable the feature
         featureFlags[flag.key] = false
@@ -442,6 +445,34 @@ export class ConfigService {
     })
 
     return featureFlags
+  }
+
+  /**
+   * Whether Matter is enabled anywhere in the Homebridge config: on the main
+   * bridge (`bridge.matter`) or on any child bridge (`_bridge.matter` in a
+   * platform or accessory block). Used to skip Matter IPC chatter — and the
+   * timeout/retry log spam it produces — when no Matter server will ever
+   * answer. The version-based `matterSupport` feature flag only proves the
+   * Homebridge runtime knows about Matter, not that the user turned it on.
+   */
+  public isMatterEnabled(): boolean {
+    const config = this.homebridgeConfig
+    if (!config) {
+      return false
+    }
+    // Matter is enabled when a `matter` block is present and not explicitly
+    // turned off via `matter.enabled: false` (the in-place-disable state).
+    const matterEnabled = (matter?: { enabled?: boolean }) => !!matter && matter.enabled !== false
+    if (matterEnabled(config.bridge?.matter)) {
+      return true
+    }
+    if (Array.isArray(config.platforms) && config.platforms.some(p => matterEnabled(p?._bridge?.matter))) {
+      return true
+    }
+    if (Array.isArray(config.accessories) && config.accessories.some(a => matterEnabled(a?._bridge?.matter))) {
+      return true
+    }
+    return false
   }
 
   /**

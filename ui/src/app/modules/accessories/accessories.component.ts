@@ -12,9 +12,7 @@ import { ServiceTypeX } from '@/app/core/accessories/accessories.interfaces'
 import { AccessoriesService } from '@/app/core/accessories/accessories.service'
 import { AccessoryTileComponent } from '@/app/core/accessories/accessory-tile/accessory-tile.component'
 import { AuthService } from '@/app/core/auth/auth.service'
-import { ApiService } from '@/app/core/communication/api.service'
 import { IoNamespace, WsService } from '@/app/core/communication/ws.service'
-import { SpinnerComponent } from '@/app/core/components/spinner/spinner.component'
 import { ChildBridgeStatusResponse } from '@/app/core/server.interfaces'
 import { SettingsService } from '@/app/core/ui/settings.service'
 import { MobileDetectService } from '@/app/core/utilities/mobile-detect.service'
@@ -37,7 +35,6 @@ import { ADD_ROOM_MODAL_DATA, EDIT_ROOM_MODAL_DATA } from '@/app/modules/accesso
     AccessoryTileComponent,
     DragHerePlaceholderComponent,
     TranslatePipe,
-    SpinnerComponent,
     FormsModule,
   ],
   standalone: true,
@@ -49,7 +46,6 @@ export class AccessoriesComponent implements OnInit, OnDestroy {
   protected $accessories = inject(AccessoriesService)
 
   private destroyRef = inject(DestroyRef)
-  private $api = inject(ApiService)
   private $auth = inject(AuthService)
   private dragulaService = inject(DragulaService)
   private $md = inject(MobileDetectService)
@@ -70,9 +66,8 @@ export class AccessoriesComponent implements OnInit, OnDestroy {
   public enableAccessories = this.$settings.env.enableAccessories
   public readonly isMobile = signal<boolean | string>(false)
   public readonly hideHidden = signal(true)
-  public readonly linkInsecure = '<a href="https://github.com/homebridge/homebridge-config-ui-x/wiki/Enabling-Accessory-Control" target="_blank"><i class="fa fa-external-link-alt primary-text"></i></a>'
-  public readonly hasPlugins = signal(false)
-  public readonly loading = signal(true)
+  public readonly linkInsecure = '<a href="https://github.com/homebridge/homebridge-config-ui-x/wiki/Enabling-Accessory-Control" target="_blank"><i class="fas fa-up-right-from-square primary-text"></i></a>'
+  public readonly hasPlugins = signal(this.$settings.env.hasInstalledPlugins ?? true)
   public manageLayoutMode = false
   private previousBridgeSelection: string[] | null = null
 
@@ -84,7 +79,7 @@ export class AccessoriesComponent implements OnInit, OnDestroy {
    * Computed property to check if filter UI should be shown
    */
   public readonly shouldShowFilters = computed(() =>
-    this.hasPlugins() && !this.loading() && this.availableBridges().length > 0,
+    this.hasPlugins() && this.availableBridges().length > 0,
   )
 
   // Getter/setter for dragula two-way binding
@@ -101,14 +96,15 @@ export class AccessoriesComponent implements OnInit, OnDestroy {
 
     this.isMobile.set(this.$md.detect.mobile() || false)
 
-    // Disable drag and drop for everything except the room title
+    // Drag-and-drop is restricted to manage-layout mode, where filters are guaranteed off and the
+    // dragula model + DOM stay 1-to-1. Allowing drag while filters hide items causes the model
+    // splice to operate on the wrong indexes (#2790).
     dragulaService.createGroup('rooms-bag', {
-      moves: (_el, _container, handle) => !this.isMobile() && !!handle?.classList.contains('drag-handle'),
+      moves: (_el, _container, handle) => this.manageLayoutMode && !!handle?.classList.contains('drag-handle'),
     })
 
-    // Disable drag and drop for the .no-drag class
     dragulaService.createGroup('services-bag', {
-      moves: el => !this.isMobile() && !el?.classList.contains('no-drag'),
+      moves: el => this.manageLayoutMode && !el?.classList.contains('no-drag'),
     })
 
     // Save the room and service layout
@@ -135,7 +131,6 @@ export class AccessoriesComponent implements OnInit, OnDestroy {
     }
 
     void this.$accessories.start()
-    void this.checkForPlugins()
 
     // Set up WebSocket connections to get custom bridge names
     this.setupBridgeNameMapping()
@@ -292,21 +287,6 @@ export class AccessoriesComponent implements OnInit, OnDestroy {
 
   public toggleLayoutLock(): void {
     this.isMobile.set(!this.isMobile())
-
-    if (this.isMobile()) {
-      const servicesBags = document.querySelectorAll('.services-bag')
-      servicesBags.forEach((servicesBag) => {
-        for (let i = 0; i < 10; i += 1) {
-          const invisibleDiv = document.createElement('div')
-          invisibleDiv.className = 'accessory-box invisible py-0 my-0'
-          invisibleDiv.style.height = '0'
-          servicesBag.appendChild(invisibleDiv)
-        }
-      })
-    } else {
-      const invisibleItems = document.querySelectorAll('.invisible')
-      invisibleItems.forEach(item => item.remove())
-    }
   }
 
   public openSupport(): void {
@@ -328,18 +308,6 @@ export class AccessoriesComponent implements OnInit, OnDestroy {
     this.ioChild?.end?.()
   }
 
-  private async checkForPlugins(): Promise<void> {
-    try {
-      const installedPlugins = await this.$api.get('/plugins')
-      this.hasPlugins.set(installedPlugins.length > 1) // ignore the ui plugin
-    } catch (error) {
-      console.error(error)
-      this.hasPlugins.set(true)
-    } finally {
-      this.loading.set(false)
-    }
-  }
-
   /**
    * Set up WebSocket connections to get custom bridge names from config
    */
@@ -349,11 +317,6 @@ export class AccessoriesComponent implements OnInit, OnDestroy {
     this.ioStatus.connected!.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(() => {
       this.ioStatus.socket.emit('monitor-server-status')
     })
-
-    // Fallback for cached connections where the connected event fires before subscription
-    if (this.ioStatus.socket.connected) {
-      this.ioStatus.socket.emit('monitor-server-status')
-    }
 
     this.ioStatus.socket.on('homebridge-status', (data: any) => {
       if (data.username) {
@@ -367,12 +330,6 @@ export class AccessoriesComponent implements OnInit, OnDestroy {
       this.ioChild.socket.emit('monitor-child-bridge-status')
       this.fetchChildBridges()
     })
-
-    // Fallback for cached connections where the connected event fires before subscription
-    if (this.ioChild.socket.connected) {
-      this.ioChild.socket.emit('monitor-child-bridge-status')
-      this.fetchChildBridges()
-    }
 
     this.ioChild.socket.on('child-bridge-status-update', (data: ChildBridgeStatusResponse) => {
       this.bridgeUsernameToNameMap.set(data.username, data.name)
@@ -452,17 +409,35 @@ export class AccessoriesComponent implements OnInit, OnDestroy {
   }
 
   /**
+   * Re-emit the rooms signal with the dropped room's services replaced.
+   * `[(dragulaModel)]="room.services"` would mutate the leaf in place
+   * without telling the signal anything had changed, leaving computeds
+   * over `rooms` stale (persistence still worked via saveLayout's
+   * synchronous read of the mutated value).
+   */
+  public onServicesReorder(
+    room: { name: string, isDefault?: boolean, services: ServiceTypeX[] },
+    newServices: ServiceTypeX[],
+  ): void {
+    this.$accessories.rooms.update(prev => prev.map(r => (
+      r === room ? { ...r, services: newServices } : r
+    )))
+  }
+
+  /**
    * Check if a service should be displayed based on current filters
    */
   public shouldDisplayService(service: ServiceTypeX): boolean {
+    // In manage layout mode, show ALL accessories so the dragula model and DOM stay 1-to-1 (#2790).
+    // Filtering inside the dragula container desynchronises model indexes from DOM indexes,
+    // which causes drops to move the wrong (unrelated) accessory.
+    if (this.manageLayoutMode) {
+      return true
+    }
+
     // Check hidden filter
     if (this.hideHidden() && service.hidden) {
       return false
-    }
-
-    // In manage layout mode, show all accessories regardless of bridge filter
-    if (this.manageLayoutMode) {
-      return true
     }
 
     // Check bridge filter

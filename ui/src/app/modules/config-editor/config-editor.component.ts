@@ -1,6 +1,7 @@
 import { ChangeDetectionStrategy, Component, createEnvironmentInjector, EnvironmentInjector, inject, OnDestroy, OnInit, Renderer2, signal } from '@angular/core'
 import { FormsModule } from '@angular/forms'
 import { ActivatedRoute, Router } from '@angular/router'
+import { NgbDropdown, NgbDropdownItem, NgbDropdownMenu, NgbDropdownToggle } from '@ng-bootstrap/ng-bootstrap/dropdown'
 import { NgbModal } from '@ng-bootstrap/ng-bootstrap/modal'
 import { NgbTooltip } from '@ng-bootstrap/ng-bootstrap/tooltip'
 import { TranslatePipe, TranslateService } from '@ngx-translate/core'
@@ -11,14 +12,18 @@ import { ToastrService } from 'ngx-toastr'
 import { firstValueFrom } from 'rxjs'
 
 import { ApiService } from '@/app/core/communication/api.service'
+import { ConfirmComponent } from '@/app/core/components/confirm/confirm.component'
 import { RestartChildBridgesComponent } from '@/app/core/components/restart-child-bridges/restart-child-bridges.component'
 import { RestartHomebridgeComponent } from '@/app/core/components/restart-homebridge/restart-homebridge.component'
 import { createChildBridgeSchema } from '@/app/core/helpers/child-bridges-schema.helper'
-import { CONFIG_RESTORE_MODAL_DATA, RESTART_CHILD_BRIDGES_MODAL_DATA } from '@/app/core/modal-data-tokens'
+import { createHapSchema } from '@/app/core/helpers/hap-schema.helper'
+import { createMatterSchema } from '@/app/core/helpers/matter-schema.helper'
+import { CONFIG_RESTORE_MODAL_DATA, CONFIRM_MODAL_DATA, RESTART_CHILD_BRIDGES_MODAL_DATA } from '@/app/core/modal-data-tokens'
 import { ChildBridge } from '@/app/core/plugins/manage-plugins.interfaces'
 import { RE_USERNAME } from '@/app/core/regex.constants'
 import { MonacoEditorService } from '@/app/core/ui/monaco-editor.service'
 import { SettingsService } from '@/app/core/ui/settings.service'
+import { ChildBridgesService } from '@/app/core/utilities/child-bridges.service'
 import { MobileDetectService } from '@/app/core/utilities/mobile-detect.service'
 import {
   AccessoryConfig,
@@ -40,6 +45,10 @@ declare global {
 @Component({
   selector: 'app-config-editor',
   imports: [
+    NgbDropdown,
+    NgbDropdownToggle,
+    NgbDropdownMenu,
+    NgbDropdownItem,
     NgbTooltip,
     EditorComponent,
     DiffEditorComponent,
@@ -53,6 +62,7 @@ declare global {
 export class ConfigEditorComponent implements OnInit, OnDestroy {
   private injector = inject(EnvironmentInjector)
   private $api = inject(ApiService)
+  private $childBridges = inject(ChildBridgesService)
   private $md = inject(MobileDetectService)
   private $modal = inject(NgbModal)
   private $monacoEditor = inject(MonacoEditorService)
@@ -70,11 +80,21 @@ export class ConfigEditorComponent implements OnInit, OnDestroy {
   private hbPendingRestart = false
   private isDebugModeEnabled = this.$settings.isFeatureEnabled('childBridgeDebugMode')
   private isMatterSupported = this.$settings.isFeatureEnabled('matterSupport')
+  private isProtocolExternalsOnlyEnabled = this.$settings.isFeatureEnabled('protocolExternalsOnly')
+  private isMatterDisableIpv4Enabled = this.$settings.isFeatureEnabled('matterDisableIpv4')
+  private isHapDisableIdentifyingMaterialEnabled = this.$settings.isFeatureEnabled('hapDisableIdentifyingMaterial')
 
   public readonly homebridgeConfig = signal<string>('')
   public readonly originalConfig = signal<string>('')
   public readonly saveInProgress = signal(false)
   public readonly isMobile = signal<boolean>(false)
+  // Lets screen-reader users opt into a plain <textarea> instead of the Monaco
+  // editor, which has well-known SR-support gaps. Persisted in localStorage so
+  // the choice survives reloads.
+  public readonly preferPlainTextEditor = signal<boolean>(
+    typeof localStorage !== 'undefined' && localStorage.getItem('hb_config_editor_plaintext') === 'true',
+  )
+
   public monacoEditor: any
   public editorOptions: any
   public monacoEditorModel!: NgxEditorModel
@@ -84,6 +104,16 @@ export class ConfigEditorComponent implements OnInit, OnDestroy {
 
   constructor() {
     this.isMobile.set(!!this.$md.detect.mobile())
+  }
+
+  /**
+   * True when Monaco is the active editing surface. In plain-text mode (or
+   * on mobile) the <textarea> drives `homebridgeConfig` directly and any
+   * retained Monaco reference points at a hidden/disposed editor whose model
+   * is stale — it must not be read from or written to.
+   */
+  private get isMonacoActive(): boolean {
+    return !this.isMobile() && !this.preferPlainTextEditor() && !!this.monacoEditor
   }
 
   public ngOnInit() {
@@ -193,6 +223,48 @@ export class ConfigEditorComponent implements OnInit, OnDestroy {
     window.editor = editor
   }
 
+  public setPlainTextEditor(enabled: boolean): void {
+    if (!!enabled === this.preferPlainTextEditor()) {
+      return
+    }
+
+    // When switching to plain text, carry any unsaved Monaco edits into
+    // `homebridgeConfig` first — the textarea renders from that signal, and
+    // Monaco edits are otherwise only synced into it on save.
+    if (enabled && this.isMonacoActive) {
+      try {
+        const value = this.monacoEditor.getModel()?.getValue()
+        if (typeof value === 'string') {
+          this.homebridgeConfig.set(value)
+        }
+      } catch (error) {
+        console.error('Failed to read monaco editor value:', error)
+      }
+    }
+
+    this.preferPlainTextEditor.set(!!enabled)
+    try {
+      localStorage.setItem('hb_config_editor_plaintext', enabled ? 'true' : 'false')
+    } catch {
+      // localStorage can be unavailable (private mode, quota); silent fall back to in-memory
+    }
+
+    // When switching back to Monaco, push the latest config into the model
+    // so the textarea's edits aren't lost.
+    if (!enabled) {
+      setTimeout(() => {
+        try {
+          if (this.monacoEditor && this.homebridgeConfig()) {
+            this.monacoEditor.getModel()?.setValue(this.homebridgeConfig())
+            this.monacoEditor.focus()
+          }
+        } catch (error) {
+          console.error('Failed to refocus monaco editor:', error)
+        }
+      }, 0)
+    }
+  }
+
   private updateDiffModels() {
     if (this.diffOriginalModel) {
       this.diffOriginalModel.code = this.originalConfig() || ''
@@ -225,15 +297,18 @@ export class ConfigEditorComponent implements OnInit, OnDestroy {
     }
 
     // Hide decorations
-    if (this.monacoEditor) {
+    if (this.isMonacoActive) {
       this.editorDecorations = this.monacoEditor.deltaDecorations(this.editorDecorations, [])
     }
 
     this.saveInProgress.set(true)
     // Verify homebridgeConfig contains valid json
     try {
-      // Get the value from the editor
-      if (!this.isMobile()) {
+      // Get the value from the editor. Only consult Monaco when it is the
+      // active surface — in plain-text mode the textarea has already kept
+      // `homebridgeConfig` in sync, and reading the retained Monaco model
+      // here would clobber those edits with its stale content.
+      if (this.isMonacoActive) {
         // Format the document
         await this.monacoEditor.getAction('editor.action.formatDocument').run()
 
@@ -380,6 +455,56 @@ export class ConfigEditorComponent implements OnInit, OnDestroy {
     this.editorOptions = { ...this.editorOptions, renderSideBySide: this.renderSideBySide() }
   }
 
+  /**
+   * Route guard hook. Returns true to allow navigation away, or
+   * resolves to false if the user picks "stay" on the unsaved-changes
+   * prompt. The route is bound to this method through the same
+   * forwarding `canDeactivate` array used by `/plugins` and `/logs`.
+   */
+  public canDeactivate(): Promise<boolean> | boolean {
+    if (!this.latestSavedConfig) {
+      return true
+    }
+    // Read from whichever editing surface is active: the textarea keeps
+    // `homebridgeConfig` in sync as the user types, so only an active
+    // Monaco holds edits the signal hasn't seen yet.
+    const rawValue = this.isMonacoActive
+      ? this.monacoEditor.getModel().getValue()
+      : this.homebridgeConfig()
+    let editorValue: HomebridgeConfig
+    try {
+      editorValue = json5.parse(rawValue)
+    } catch {
+      // Invalid JSON in the editor — definitely an unsaved state worth
+      // warning about.
+      return this.confirmDiscardChanges()
+    }
+    if (isEqual(editorValue, this.latestSavedConfig)) {
+      return true
+    }
+    return this.confirmDiscardChanges()
+  }
+
+  private confirmDiscardChanges(): Promise<boolean> {
+    const injector = createEnvironmentInjector([{
+      provide: CONFIRM_MODAL_DATA,
+      useValue: {
+        title: this.$translate.instant('config.label_unsaved_changes'),
+        message: this.$translate.instant('config.message_unsaved_changes'),
+        confirmButtonLabel: this.$translate.instant('form.button_discard'),
+        confirmButtonClass: 'btn-danger',
+        faIconClass: 'fas fa-triangle-exclamation orange-text',
+      },
+    }], this.injector)
+
+    const ref = this.$modal.open(ConfirmComponent, {
+      size: 'lg',
+      backdrop: 'static',
+      injector,
+    })
+    return ref.result.then(() => true, () => false)
+  }
+
   public ngOnDestroy() {
     const content = document.querySelector('.content')
     this.$renderer.removeStyle(content, 'height')
@@ -400,6 +525,11 @@ export class ConfigEditorComponent implements OnInit, OnDestroy {
       if ((window as any).monaco) {
         const originalUri = (window as any).monaco.Uri.parse('file:///original.json')
         const modifiedUri = (window as any).monaco.Uri.parse('file:///modified.json')
+        // The main editor's model lives at this URI (see ngOnInit init
+        // path). Without disposing it here, every revisit creates another
+        // model at the same URI and Monaco can fail to attach the JSON
+        // schema to the new editor — schema validation silently breaks.
+        const mainUri = (window as any).monaco.Uri.parse('a://homebridge/config.json')
 
         const existingOriginalModel = (window as any).monaco.editor.getModel(originalUri)
         if (existingOriginalModel) {
@@ -409,6 +539,11 @@ export class ConfigEditorComponent implements OnInit, OnDestroy {
         const existingModifiedModel = (window as any).monaco.editor.getModel(modifiedUri)
         if (existingModifiedModel) {
           existingModifiedModel.dispose()
+        }
+
+        const existingMainModel = (window as any).monaco.editor.getModel(mainUri)
+        if (existingMainModel) {
+          existingMainModel.dispose()
         }
 
         // Clean up validation schemas to prevent interference with other Monaco editors
@@ -472,7 +607,7 @@ export class ConfigEditorComponent implements OnInit, OnDestroy {
    * Highlight the problematic rows in the editor
    */
   private highlightOffendingArrayItem(block: string) {
-    if (!this.monacoEditor) {
+    if (!this.isMonacoActive) {
       return
     }
 
@@ -512,6 +647,9 @@ export class ConfigEditorComponent implements OnInit, OnDestroy {
     const childBridgeSchema = createChildBridgeSchema(this.$translate, {
       isDebugModeEnabled: this.isDebugModeEnabled,
       isMatterSupported: this.isMatterSupported,
+      isProtocolExternalsOnlyEnabled: this.isProtocolExternalsOnlyEnabled,
+      isMatterDisableIpv4Enabled: this.isMatterDisableIpv4Enabled,
+      isHapDisableIdentifyingMaterialEnabled: this.isHapDisableIdentifyingMaterialEnabled,
     });
 
     (window as any).monaco.languages.json.jsonDefaults.setDiagnosticsOptions({
@@ -612,24 +750,9 @@ export class ConfigEditorComponent implements OnInit, OnDestroy {
                       description: this.$translate.instant('status.widget.network.network_interface'),
                     },
                   },
+                  hap: createHapSchema(this.$translate, this.isProtocolExternalsOnlyEnabled, 'main', this.isHapDisableIdentifyingMaterialEnabled),
                   ...this.isMatterSupported
-                    ? {
-                        matter: {
-                          type: 'object',
-                          additionalProperties: false,
-                          title: this.$translate.instant('settings.matter.title'),
-                          description: 'Matter-specific configuration for the main bridge.',
-                          properties: {
-                            port: {
-                              type: 'number',
-                              title: this.$translate.instant('settings.matter.port'),
-                              description: this.$translate.instant('settings.matter.port_desc'),
-                              minimum: 1025,
-                              maximum: 65534,
-                            },
-                          },
-                        },
-                      }
+                    ? { matter: createMatterSchema(this.$translate, this.isProtocolExternalsOnlyEnabled, 'main', this.isMatterDisableIpv4Enabled) }
                     : {},
                 },
                 default: { name: 'Homebridge', username: '0E:89:49:64:91:86', port: 51173, pin: '6302-7655' },
@@ -1020,6 +1143,16 @@ export class ConfigEditorComponent implements OnInit, OnDestroy {
                                 pattern: '^(?:@[\\w-]+(?:\\.[\\w-]+)*/)?homebridge-[\\w-]+$',
                               },
                             },
+                            hideChildBridgeSetupFor: {
+                              type: 'array',
+                              title: this.$translate.instant('config.hide_child_bridge_setup'),
+                              description: 'A list of plugin names for which the "set up child bridge" recommendation icon will be hidden.',
+                              items: {
+                                type: 'string',
+                                title: this.$translate.instant('accessories.plugin'),
+                                pattern: '^(?:@[\\w-]+(?:\\.[\\w-]+)*/)?homebridge-[\\w-]+$',
+                              },
+                            },
                           },
                         },
                         nodeUpdatePolicy: {
@@ -1295,9 +1428,25 @@ export class ConfigEditorComponent implements OnInit, OnDestroy {
 
   private async saveConfig(config: HomebridgeConfig) {
     try {
-      const data = await this.$api.post('/config-editor', config)
-      this.homebridgeConfig.set(JSON.stringify(data, null, 4))
-      await this.detectSavesChangesForRestart()
+      const response = await this.$api.post<{ config: HomebridgeConfig, affectedBridges: ChildBridge[] }>(
+        '/config-editor?include=restart-info',
+        config,
+      )
+      this.homebridgeConfig.set(JSON.stringify(response.config, null, 4))
+      // Push the server-normalised text into the Monaco model so the
+      // editor's view matches the canonical saved state. Without this,
+      // any whitespace / key-order normalisation the server applied
+      // makes determineRestartType think the editor still differs from
+      // the saved config, surfacing phantom restart prompts after a
+      // no-op save. (Plain-text mode renders from `homebridgeConfig`
+      // directly, so only an active Monaco needs the push.)
+      if (this.isMonacoActive) {
+        this.monacoEditor.getModel()?.setValue(this.homebridgeConfig())
+      }
+      // Phase 7: server returns affected bridges inline so we no longer
+      // need a follow-up /status/homebridge/child-bridges call to compute
+      // child-bridge restart targets.
+      await this.detectSavesChangesForRestart(response.affectedBridges)
     } catch (error) {
       console.error(error)
       this.$toastr.error(this.$translate.instant('config.failed_to_save_config'), this.$translate.instant('toast.title_error'))
@@ -1364,8 +1513,8 @@ export class ConfigEditorComponent implements OnInit, OnDestroy {
     }
   }
 
-  private async detectSavesChangesForRestart() {
-    const restartType = await this.determineRestartType()
+  private async detectSavesChangesForRestart(affectedBridges?: ChildBridge[]) {
+    const restartType = await this.determineRestartType(affectedBridges)
 
     if (restartType === 'full') {
       // If any of the keys inside the platforms[].entry where entry.platform === 'config' have changed, we need a full service restart
@@ -1379,7 +1528,7 @@ export class ConfigEditorComponent implements OnInit, OnDestroy {
     this.latestSavedConfig = JSON.parse(this.homebridgeConfig())
   }
 
-  private async determineRestartType(): Promise<'none' | 'child' | 'full'> {
+  private async determineRestartType(affectedBridges?: ChildBridge[]): Promise<'none' | 'child' | 'full'> {
     // If homebridge is pending a restart, we don't even need to start with these checks
     if (this.hbPendingRestart) {
       return 'full'
@@ -1476,12 +1625,20 @@ export class ConfigEditorComponent implements OnInit, OnDestroy {
     // At this point we have a list of the changed entries, and we know they all have a _bridge key
     // Now we can start to form a list of the child bridges that we can restart.
     try {
-      const data: ChildBridge[] = await this.$api.get('/status/homebridge/child-bridges')
+      // Phase 7: bridges come from the save response when available, so we
+      // skip the separate /status/homebridge/child-bridges fetch. Fall back
+      // to the service (which is cached) if a caller invoked this without
+      // bridges — keeps the older code path working for any call sites that
+      // run the diff outside of saveConfig.
+      const data = affectedBridges ?? await this.$childBridges.getAll()
 
       // Match up the changed entries with the child bridges
       for (const entry of changedEntries) {
         // Grab the username from the _bridge key, uppercase it, and find the matching child bridge
-        const configUsername = entry._bridge!.username.toUpperCase()
+        const configUsername = entry._bridge?.username?.toUpperCase()
+        if (!configUsername) {
+          return 'full'
+        }
         const childBridge = data.find(({ username }) => username === configUsername)
         if (childBridge) {
           if (!this.childBridgesToRestart.some((b: ChildBridgeToRestart) => b.username === childBridge.username)) {
@@ -1556,7 +1713,7 @@ export class ConfigEditorComponent implements OnInit, OnDestroy {
     } catch (e) {
       const config = json5.parse(this.homebridgeConfig())
       this.homebridgeConfig.set(JSON.stringify(config, null, 4))
-      if (this.monacoEditor) {
+      if (this.isMonacoActive) {
         this.monacoEditor.getModel().setValue(this.homebridgeConfig())
       }
       return config

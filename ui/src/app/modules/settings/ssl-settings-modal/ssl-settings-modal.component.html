@@ -10,13 +10,13 @@
     ></button>
   </div>
   <div class="modal-body">
-    <! -- SSL Mode Selection - ->
+    <!-- SSL Mode Selection -->
     <ul
       class="list-group list-group-box mb-0"
       role="radiogroup"
       [attr.aria-label]="'settings.security.https_configure' | translate"
     >
-      <! -- Option: Off - ->
+      <!-- Option: Off -->
       <li class="list-group-item text-start">
         <label class="d-flex align-items-center w-100 mb-0 cursor-pointer">
           <input
@@ -45,7 +45,7 @@
         </label>
       </li>
 
-      <! -- Option: Self-Signed - ->
+      <!-- Option: Self-Signed -->
       <li class="list-group-item text-start">
         <label class="d-flex align-items-center w-100 mb-0 cursor-pointer">
           <input
@@ -74,7 +74,7 @@
         </label>
       </li>
 
-      <! -- Option: Key + Cert - ->
+      <!-- Option: Key + Cert -->
       <li class="list-group-item text-start">
         <label class="d-flex align-items-center w-100 mb-0 cursor-pointer">
           <input
@@ -103,7 +103,7 @@
         </label>
       </li>
 
-      <! -- Option: PFX - ->
+      <!-- Option: PFX -->
       <li class="list-group-item text-start">
         <label class="d-flex align-items-center w-100 mb-0 cursor-pointer">
           <input
@@ -133,7 +133,7 @@
       </li>
     </ul>
 
-    <! -- Configuration Section (shown based on selected mode) - ->
+    <!-- Configuration Section (shown based on selected mode) -->
     @if (selectedMode() === 'selfsigned') {
       <ul class="list-group list-group-box mt-4 mb-0">
         <li class="list-group-item">
@@ -153,14 +153,18 @@
         <li class="list-group-item">
           {{ 'settings.security.key' | translate }}
           <input #keyInput type="file" class="form-control" accept=".pem,.key" (change)="onKeyChange($event)" />
-          @if (keyPathControl.value) {
+          @if (pendingKeyFile()) {
+            <small class="form-text primary-text font-monospace">{{ pendingKeyFile()?.name }}</small>
+          } @else if (keyPathControl.value) {
             <small class="form-text grey-text font-monospace">{{ keyPathControl.value }}</small>
           }
         </li>
         <li class="list-group-item">
           {{ 'settings.security.cert' | translate }}
           <input #certInput type="file" class="form-control" accept=".pem,.crt" (change)="onCertChange($event)" />
-          @if (certPathControl.value) {
+          @if (pendingCertFile()) {
+            <small class="form-text primary-text font-monospace">{{ pendingCertFile()?.name }}</small>
+          } @else if (certPathControl.value) {
             <small class="form-text grey-text font-monospace">{{ certPathControl.value }}</small>
           }
         </li>
@@ -171,7 +175,9 @@
         <li class="list-group-item">
           {{ 'settings.security.pfx' | translate }}
           <input #pfxInput type="file" class="form-control" accept=".pfx,.p12" (change)="onPfxChange($event)" />
-          @if (pfxPathControl.value) {
+          @if (pendingPfxFile()) {
+            <small class="form-text primary-text font-monospace">{{ pendingPfxFile()?.name }}</small>
+          } @else if (pfxPathControl.value) {
             <small class="form-text grey-text font-monospace">{{ pfxPathControl.value }}</small>
           }
         </li>

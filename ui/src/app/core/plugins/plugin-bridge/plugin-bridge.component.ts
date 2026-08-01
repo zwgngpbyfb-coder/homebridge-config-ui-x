@@ -28,6 +28,7 @@ import {
   RE_NON_ALNUM,
 } from '@/app/core/regex.constants'
 import { SettingsService } from '@/app/core/ui/settings.service'
+import { ChildBridgesService } from '@/app/core/utilities/child-bridges.service'
 
 @Component({
   selector: 'app-plugin-bridge',
@@ -46,6 +47,7 @@ export class PluginBridgeComponent implements OnInit {
   // 1. Injected Dependencies
   private $activeModal = inject(NgbActiveModal)
   private $api = inject(ApiService)
+  private $childBridges = inject(ChildBridgesService)
   private $modal = inject(NgbModal)
   private $plugin = inject(ManagePluginsService)
   private $router = inject(Router)
@@ -58,6 +60,7 @@ export class PluginBridgeComponent implements OnInit {
   public plugin = this.modalData.plugin
   public schema = this.modalData.schema
   public justInstalled = this.modalData.justInstalled ?? false
+  private editorContext = this.modalData.editorContext
 
   // 3. Signals
   public readonly loading = signal(true)
@@ -67,16 +70,19 @@ export class PluginBridgeComponent implements OnInit {
   public readonly selectedBlock = signal<string>('0')
   public readonly isPlatform = signal<boolean>(false)
   public readonly enabledBlocks = signal<Record<number, boolean>>({})
+  public readonly hapEnabledBlocks = signal<Record<number, boolean>>({})
   public readonly matterEnabledBlocks = signal<Record<number, boolean>>({})
   public readonly showAdvanced = signal(false)
   public readonly globalDebug = signal<string>('')
   public readonly globalNodeOptions = signal<string>('')
+  public readonly hideChildBridgeSetup = signal<boolean>(false)
 
   // 6. Other Properties
   private matterExplicitlyDisabledBeforeChildBridge: Set<number> = new Set()
   private bridgeConfigs = new Map<string, BridgeConfig>()
   private originalScheduledRestartCrons = new Map<string, string | null>()
   private originalHideAlerts = new Map<string, { hideHapAlert?: boolean, hideMatterAlert?: boolean }>()
+  private originalHideChildBridgeSetup = false
   public readonly bridgeCache = signal<Map<number, Record<string, any>>>(new Map())
   public readonly originalBridges = signal<any[]>([])
   public readonly deviceInfo = signal<Map<string, DeviceInfo | false>>(new Map())
@@ -92,10 +98,37 @@ export class PluginBridgeComponent implements OnInit {
   public readonly currentlySelectedLink = signal<PluginBridgeAccessoryLink | null>(null)
   public readonly currentBridgeHasLinks = signal<boolean>(false)
   public isMatterSupported = this.$settings.isFeatureEnabled('matterSupport')
+  // When false (older Homebridge), at least one of HAP/Matter must stay enabled.
+  public allowDisableAllProtocols = this.$settings.isFeatureEnabled('disableAllProtocols')
+  // When true (Homebridge >= 2.0.3-beta.22), disabling Matter on a child bridge
+  // is non-destructive (_bridge.matter.enabled=false, storage kept).
+  public allowMatterDisableInPlace = this.$settings.isFeatureEnabled('matterDisableInPlace')
+  // When true (Homebridge >= 2.0.3-beta.26), HAP config uses the nested object
+  // form (`{ enabled?, externalsOnly? }`) and both HAP and Matter expose an
+  // externalsOnly toggle that suppresses the bridge accessory/node itself
+  // while still allowing plugins to publish external accessories.
+  public isProtocolExternalsOnlyEnabled = this.$settings.isFeatureEnabled('protocolExternalsOnly')
+  // Tracks whether HAP externalsOnly is set, keyed by block index. Only meaningful
+  // when isProtocolExternalsOnlyEnabled is true and HAP is disabled for the block.
+  public readonly hapExternalsOnlyBlocks = signal<Record<number, boolean>>({})
+  // When true (Homebridge >= 2.2.2-beta.0), HAP exposes a toggle that disables
+  // username-derived identifying material in bridge and mDNS service names.
+  public isHapDisableIdentifyingMaterialEnabled = this.$settings.isFeatureEnabled('hapDisableIdentifyingMaterial')
+  // Tracks whether HAP disableIdentifyingMaterial is set, keyed by block index.
+  public readonly hapDisableIdentifyingMaterialBlocks = signal<Record<number, boolean>>({})
+  // Tracks whether Matter externalsOnly is set, keyed by block index. Only meaningful
+  // when isProtocolExternalsOnlyEnabled is true and Matter is disabled for the block.
+  public readonly matterExternalsOnlyBlocks = signal<Record<number, boolean>>({})
+  // When true (Homebridge >= 2.2.0), Matter exposes a disableIpv4 toggle that
+  // makes the Matter mDNS responder IPv6-only.
+  public isMatterDisableIpv4Enabled = this.$settings.isFeatureEnabled('matterDisableIpv4')
+  // Tracks whether Matter disableIpv4 is set, keyed by block index. Only
+  // meaningful when isMatterDisableIpv4Enabled is true and Matter is enabled.
+  public readonly matterDisableIpv4Blocks = signal<Record<number, boolean>>({})
   public readonly defaultIcon = 'assets/hb-icon.png'
   public readonly linkChildBridges = '<a href="https://github.com/homebridge/homebridge/wiki/Child-Bridges" target="_blank"><i class="fas fa-external-link-alt primary-text"></i></a>'
-  public readonly linkDebug = '<a href="https://github.com/homebridge/homebridge-config-ui-x/wiki/Debug-Common-Values" target="_blank"><i class="fa fa-external-link-alt primary-text"></i></a>'
-  public readonly linkCron = '<a href="https://crontab.guru/" target="_blank" rel="noopener noreferrer"><i class="fa fa-external-link-alt primary-text"></i></a>'
+  public readonly linkDebug = '<a href="https://github.com/homebridge/homebridge-config-ui-x/wiki/Debug-Common-Values" target="_blank"><i class="fas fa-up-right-from-square primary-text"></i></a>'
+  public readonly linkCron = '<a href="https://crontab.guru/" target="_blank" rel="noopener noreferrer"><i class="fas fa-up-right-from-square primary-text"></i></a>'
 
   // 7. Lifecycle Hooks
   public ngOnInit(): void {
@@ -161,6 +194,10 @@ export class PluginBridgeComponent implements OnInit {
       // Update currently selected link
       this.currentlySelectedLink.set(this.accessoryBridgeLinks().find(link => link.index === selectedBlock) || null)
       this.enabledBlocks.update(current => ({ ...current, [Number(selectedBlock)]: true }))
+      // Linked accessory blocks always ride HAP on the shared bridge (Matter is
+      // platform-only), so mark HAP enabled — otherwise the save-time
+      // "at least one protocol" guard wrongly rejects the linked block.
+      this.hapEnabledBlocks.update(current => ({ ...current, [Number(selectedBlock)]: true }))
 
       // Update this block with the bridge details
       const block = configBlocks[Number(selectedBlock)]
@@ -175,6 +212,9 @@ export class PluginBridgeComponent implements OnInit {
     try {
       await Promise.all([this.getPluginType(), this.loadPluginConfig(), this.loadBridgeConfigs(), this.loadGlobalStartupSettings()])
       this.canShowBridgeDebug.set(this.$settings.isFeatureEnabled('childBridgeDebugMode'))
+      const initialHideSetup = !!this.plugin && !!this.$settings.env.plugins?.hideChildBridgeSetupFor?.includes(this.plugin.name)
+      this.hideChildBridgeSetup.set(initialHideSetup)
+      this.originalHideChildBridgeSetup = initialHideSetup
     } catch (error) {
       console.error('Failed to initialize:', error)
       const message = error instanceof Error ? error.message : 'Failed to initialize component'
@@ -191,7 +231,9 @@ export class PluginBridgeComponent implements OnInit {
     }
 
     try {
-      const alias = await this.$api.get(`/plugins/alias/${encodeURIComponent(plugin.name)}`)
+      const alias = this.editorContext?.alias
+        ? this.editorContext.alias
+        : await this.$api.get(`/plugins/alias/${encodeURIComponent(plugin.name)}`)
       this.isPlatform.set(alias.pluginType === 'platform')
     } catch (error) {
       console.error(error)
@@ -208,12 +250,42 @@ export class PluginBridgeComponent implements OnInit {
     }
 
     try {
-      const loadedConfigBlocks = await this.$api.get(`/config-editor/plugin/${encodeURIComponent(plugin.name)}`)
+      const loadedConfigBlocks: any[] = this.editorContext?.config
+        ?? await this.$api.get(`/config-editor/plugin/${encodeURIComponent(plugin.name)}`)
       this.configBlocks.set(loadedConfigBlocks)
 
       for (const [i, block] of loadedConfigBlocks.entries()) {
         if (block._bridge) {
           this.enabledBlocks.update(current => ({ ...current, [i]: true }))
+
+          // HAP is enabled by default. Two shapes are tolerated:
+          //   - Legacy boolean: `_bridge.hap === false` means disabled.
+          //   - Nested object: `_bridge.hap.enabled === false` means disabled,
+          //     and `_bridge.hap.externalsOnly === true` is also surfaced.
+          // Accessory child bridges cannot disable HAP (no Matter alternative)
+          // and never have externalsOnly meaning. They may still customize
+          // identifying material through the nested HAP object.
+          const hap = block._bridge.hap
+          let hapEnabled = true
+          let hapExternalsOnly = false
+          if (!block.accessory) {
+            if (hap === false) {
+              hapEnabled = false
+            } else if (typeof hap === 'object' && hap !== null) {
+              hapEnabled = hap.enabled !== false
+              hapExternalsOnly = hap.externalsOnly === true
+            }
+          }
+          this.hapEnabledBlocks.update(current => ({ ...current, [i]: hapEnabled }))
+          if (this.isProtocolExternalsOnlyEnabled) {
+            this.hapExternalsOnlyBlocks.update(current => ({ ...current, [i]: hapExternalsOnly }))
+          }
+          if (this.isHapDisableIdentifyingMaterialEnabled) {
+            this.hapDisableIdentifyingMaterialBlocks.update(current => ({
+              ...current,
+              [i]: typeof hap === 'object' && hap !== null && hap.disableIdentifyingMaterial === true,
+            }))
+          }
         }
 
         if (block._bridge && block._bridge.username) {
@@ -255,10 +327,28 @@ export class PluginBridgeComponent implements OnInit {
             // Strip Matter config from accessory-based plugins
             delete block._bridge.matter
           } else {
-            this.matterEnabledBlocks.update(current => ({ ...current, [i]: true }))
+            // A block with `enabled: false` is the in-place disabled state — the
+            // toggle shows off, but the port + commissioning storage are kept.
+            const matterEnabled = !this.allowMatterDisableInPlace || block._bridge.matter.enabled !== false
+            this.matterEnabledBlocks.update(current => ({ ...current, [i]: matterEnabled }))
+            // externalsOnly is only meaningful on the new homebridge runtime
+            // (>= 2.0.3-beta.26) and only when matter is disabled (validation
+            // requires enabled: false alongside externalsOnly: true).
+            if (this.isProtocolExternalsOnlyEnabled) {
+              this.matterExternalsOnlyBlocks.update(current => ({
+                ...current,
+                [i]: block._bridge.matter.externalsOnly === true,
+              }))
+            }
+            if (this.isMatterDisableIpv4Enabled) {
+              this.matterDisableIpv4Blocks.update(current => ({
+                ...current,
+                [i]: block._bridge.matter.disableIpv4 === true,
+              }))
+            }
 
-            // Only cache port - name is now shared at _bridge level
-            this.matterBridgeCache.update(current => new Map(current).set(i, { port: block._bridge.matter.port }))
+            // Only cache port + disableIpv4 - name is now shared at _bridge level
+            this.matterBridgeCache.update(current => new Map(current).set(i, { port: block._bridge.matter.port, disableIpv4: block._bridge.matter.disableIpv4 === true }))
             this.originalMatterBridges.update(current => [...current, { port: block._bridge.matter.port }])
             // Use username as key, just like HAP
             if (block._bridge.username) {
@@ -319,6 +409,10 @@ export class PluginBridgeComponent implements OnInit {
     if (enable) {
       const bridgeCache = this.bridgeCache().get(Number(index))
       const matterCache = this.matterBridgeCache().get(Number(index))
+      const keepHapDisableIdentifyingMaterial = this.isHapDisableIdentifyingMaterialEnabled
+        && typeof bridgeCache?.hap === 'object'
+        && bridgeCache.hap !== null
+        && bridgeCache.hap.disableIdentifyingMaterial === true
 
       // Always create HAP bridge configuration when HAP toggle is enabled
       block._bridge = {
@@ -330,15 +424,20 @@ export class PluginBridgeComponent implements OnInit {
         firmwareRevision: bridgeCache?.firmwareRevision,
         debugModeEnabled: bridgeCache?.debugModeEnabled,
         env: bridgeCache?.env || {},
+        ...(keepHapDisableIdentifyingMaterial ? { hap: { disableIdentifyingMaterial: true } } : {}),
       }
 
       // Restore Matter configuration if it was previously cached (cached means it was enabled before disabling)
       // BUT only if the user didn't explicitly disable Matter before disabling the child bridge
       if (matterCache && !this.matterExplicitlyDisabledBeforeChildBridge.has(Number(index))) {
-        // Only restore port - name is shared at _bridge level
+        // Only restore port + disableIpv4 - name is shared at _bridge level
         // Use cached port if available, otherwise get a new Matter port
         block._bridge.matter = {
           port: matterCache.port ?? await this.getUnusedMatterPort(),
+          ...(matterCache.disableIpv4 === true ? { disableIpv4: true } : {}),
+        }
+        if (this.isMatterDisableIpv4Enabled) {
+          this.matterDisableIpv4Blocks.update(current => ({ ...current, [Number(index)]: matterCache.disableIpv4 === true }))
         }
 
         // Also restore the enabled state
@@ -380,15 +479,26 @@ export class PluginBridgeComponent implements OnInit {
 
       // Set enabled state to true
       this.enabledBlocks.update(current => ({ ...current, [Number(index)]: true }))
+
+      // HAP defaults to on whenever a child bridge is enabled
+      this.hapEnabledBlocks.update(current => ({ ...current, [Number(index)]: true }))
+      if (this.isHapDisableIdentifyingMaterialEnabled) {
+        this.hapDisableIdentifyingMaterialBlocks.update(current => ({
+          ...current,
+          [Number(index)]: keepHapDisableIdentifyingMaterial,
+        }))
+      }
     } else {
       // Set enabled state to false
       this.enabledBlocks.update(current => ({ ...current, [Number(index)]: false }))
+      this.hapEnabledBlocks.update(current => ({ ...current, [Number(index)]: false }))
 
       // Cache Matter configuration before deleting if Matter is enabled
       if (block._bridge?.matter && this.matterEnabledBlocks()[Number(index)]) {
-        // Only cache port - name is shared at _bridge level
+        // Only cache port + disableIpv4 - name is shared at _bridge level
         this.matterBridgeCache.update(current => new Map(current).set(Number(index), {
           port: block._bridge.matter.port,
+          disableIpv4: block._bridge.matter.disableIpv4 === true,
         }))
       }
 
@@ -525,10 +635,10 @@ export class PluginBridgeComponent implements OnInit {
   private async getMatterCommissioningInfo(username: string) {
     try {
       // Get all child bridges from the status endpoint
-      const childBridges = await this.$api.get('/status/homebridge/child-bridges')
+      const childBridges = await this.$childBridges.getAll()
 
       // Find the bridge matching this username
-      const bridge = childBridges.find((b: any) => b.username === username)
+      const bridge = childBridges.find(b => b.username === username)
 
       if (bridge && bridge.matterSetupUri) {
         // Store the Matter commissioning info
@@ -554,7 +664,7 @@ export class PluginBridgeComponent implements OnInit {
     }
   }
 
-  public async toggleMatterBridge(block: any, enable: boolean, index: string): Promise<void> {
+  public async toggleMatterBridge(block: any, enable: boolean, index: string, event?: Event): Promise<void> {
     const plugin = this.plugin
     if (!plugin) {
       return
@@ -562,13 +672,34 @@ export class PluginBridgeComponent implements OnInit {
 
     // Matter is only supported for platform-based plugins
     if (block.accessory) {
+      this.syncCheckboxDom(event, false)
       this.matterEnabledBlocks.update(current => ({ ...current, [Number(index)]: false }))
+      return
+    }
+
+    // Refuse to disable Matter when HAP is also off — at least one protocol is
+    // required unless the running Homebridge supports disabling all protocols.
+    if (!enable && !this.hapEnabledBlocks()[Number(index)] && !this.allowDisableAllProtocols) {
+      this.$toastr.info(
+        this.$translate.instant('child_bridge.config.disable_matter_requires_hap'),
+        this.$translate.instant('toast.title_notice'),
+      )
+      this.syncCheckboxDom(event, true)
+      this.matterEnabledBlocks.update(current => ({ ...current, [Number(index)]: true }))
       return
     }
 
     if (enable) {
       // Set enabled state to true
       this.matterEnabledBlocks.update(current => ({ ...current, [Number(index)]: true }))
+      // Re-enabling Matter must clear any lingering externalsOnly — the
+      // runtime validation rejects `enabled: true + externalsOnly: true`.
+      if (this.isProtocolExternalsOnlyEnabled) {
+        this.matterExternalsOnlyBlocks.update(current => ({ ...current, [Number(index)]: false }))
+        if (block._bridge?.matter?.externalsOnly !== undefined) {
+          delete block._bridge.matter.externalsOnly
+        }
+      }
 
       const matterCache = this.matterBridgeCache().get(Number(index))
 
@@ -590,13 +721,21 @@ export class PluginBridgeComponent implements OnInit {
         port = await this.getUnusedMatterPort()
       }
 
-      // Only store port in matter config - name is now shared at _bridge level
+      // Preserve disableIpv4 across the rebuild: an in-place-disabled block
+      // still carries it, otherwise fall back to the cached value.
+      const keepDisableIpv4 = block._bridge.matter?.disableIpv4 === true || matterCache?.disableIpv4 === true
+
+      // Only store port + disableIpv4 in matter config - name is now shared at _bridge level
       block._bridge.matter = {
         port,
+        ...(keepDisableIpv4 ? { disableIpv4: true } : {}),
+      }
+      if (this.isMatterDisableIpv4Enabled) {
+        this.matterDisableIpv4Blocks.update(current => ({ ...current, [Number(index)]: keepDisableIpv4 }))
       }
 
-      // Update cache with current values (only port)
-      this.matterBridgeCache.update(current => new Map(current).set(Number(index), { port }))
+      // Update cache with current values (only port + disableIpv4)
+      this.matterBridgeCache.update(current => new Map(current).set(Number(index), { port, disableIpv4: keepDisableIpv4 }))
 
       // If this was marked for deletion, remove it from the delete list
       if (block._bridge.username) {
@@ -624,15 +763,36 @@ export class PluginBridgeComponent implements OnInit {
       // Set enabled state to false
       this.matterEnabledBlocks.update(current => ({ ...current, [Number(index)]: false }))
 
+      if (this.allowMatterDisableInPlace) {
+        // In-place disable (Homebridge >= 2.0.3-beta.22): keep the matter block,
+        // port and on-disk commissioning; just mark it disabled so re-enabling
+        // does not require re-commissioning.
+        if (block._bridge?.matter) {
+          this.matterBridgeCache.update(current => new Map(current).set(Number(index), {
+            port: block._bridge.matter.port,
+            disableIpv4: block._bridge.matter.disableIpv4 === true,
+          }))
+          block._bridge.matter.enabled = false
+        }
+        // Hide commissioning (QR) info while it is disabled
+        if (block._bridge?.username) {
+          this.matterDeviceInfo.update(current => new Map(current).set(block._bridge.username, null))
+        }
+        return
+      }
+
+      // Legacy teardown (older Homebridge): remove the block and delete its
+      // commissioning storage on save.
       // Track for deletion if this was originally enabled
       const wasOriginallyEnabled = this.originalMatterBridges().some(m =>
         block._bridge?.matter && m.port === block._bridge.matter.port,
       )
 
-      // Cache the current values before deleting (for potential restore) - only port
+      // Cache the current values before deleting (for potential restore) - only port + disableIpv4
       if (block._bridge && block._bridge.matter) {
         this.matterBridgeCache.update(current => new Map(current).set(Number(index), {
           port: block._bridge.matter.port,
+          disableIpv4: block._bridge.matter.disableIpv4 === true,
         }))
         delete block._bridge.matter
       }
@@ -661,6 +821,250 @@ export class PluginBridgeComponent implements OnInit {
     }
   }
 
+  public async toggleHapBridge(block: any, enable: boolean, index: string, event?: Event): Promise<void> {
+    const idx = Number(index)
+
+    // Accessory-style child bridges cannot disable HAP (no Matter alternative).
+    if (!enable && block.accessory) {
+      this.$toastr.error(
+        this.$translate.instant('child_bridge.config.hap_disabled_for_accessory'),
+        this.$translate.instant('toast.title_error'),
+      )
+      this.syncCheckboxDom(event, true)
+      this.hapEnabledBlocks.update(current => ({ ...current, [idx]: true }))
+      return
+    }
+
+    // Mutual exclusion: refuse to disable HAP unless Matter is enabled for this
+    // block — unless the running Homebridge supports disabling all protocols.
+    if (!enable && !this.matterEnabledBlocks()[idx] && !this.allowDisableAllProtocols) {
+      this.$toastr.info(
+        this.$translate.instant('child_bridge.config.disable_hap_requires_matter'),
+        this.$translate.instant('toast.title_notice'),
+      )
+      this.syncCheckboxDom(event, true)
+      this.hapEnabledBlocks.update(current => ({ ...current, [idx]: true }))
+      return
+    }
+
+    if (enable) {
+      const keepDisableIdentifyingMaterial = this.isHapDisableIdentifyingMaterialEnabled
+        && this.hapDisableIdentifyingMaterialBlocks()[idx] === true
+      this.hapEnabledBlocks.update(current => ({ ...current, [idx]: true }))
+      // Re-enabling HAP must also clear any lingering externalsOnly setting —
+      // the validation rule on the new runtime is `externalsOnly requires
+      // enabled: false`, so this combination would be rejected.
+      if (this.isProtocolExternalsOnlyEnabled) {
+        this.hapExternalsOnlyBlocks.update(current => ({ ...current, [idx]: false }))
+      }
+
+      if (!block._bridge) {
+        block._bridge = { env: {} }
+      }
+
+      // Restore HAP defaults if missing (Matter-only bridge gaining HAP).
+      if (!block._bridge.username) {
+        block._bridge.username = this.generateUsername()
+      }
+      if (!block._bridge.port) {
+        block._bridge.port = await this.getUnusedPort()
+      }
+      if (!block._bridge.name && this.plugin) {
+        block._bridge.name = this.sanitizeBridgeName(this.plugin.displayName || this.plugin.name)
+      }
+
+      if (keepDisableIdentifyingMaterial) {
+        block._bridge.hap = { disableIdentifyingMaterial: true }
+      } else {
+        delete block._bridge.hap
+      }
+
+      this.bridgeCache.update(current => new Map(current).set(idx, block._bridge))
+      await this.getDeviceInfo(block._bridge.username)
+    } else {
+      this.hapEnabledBlocks.update(current => ({ ...current, [idx]: false }))
+      block._bridge = block._bridge || {}
+      this.writeHapDisabled(block, idx)
+    }
+  }
+
+  /**
+   * Write the "HAP disabled" shape onto a bridge block.
+   *
+   * Older Homebridge expects `_bridge.hap: false`; >= 2.0.3-beta.26 expects
+   * `_bridge.hap: { enabled: false }`. The feature flag decides which shape
+   * gets written. externalsOnly is never set here — disabling HAP transitions
+   * the block to the plain disabled shape, and the externalsOnly toggle (which
+   * only appears once HAP is disabled) writes the externalsOnly shape itself
+   * via toggleHapExternalsOnly(). The independent disableIdentifyingMaterial
+   * preference is preserved in either nested disabled shape.
+   */
+  private writeHapDisabled(block: any, idx: number): void {
+    if (this.isProtocolExternalsOnlyEnabled || this.isHapDisableIdentifyingMaterialEnabled) {
+      block._bridge.hap = {
+        enabled: false,
+        ...(this.hapDisableIdentifyingMaterialBlocks()[idx] === true
+          ? { disableIdentifyingMaterial: true }
+          : {}),
+      }
+    } else {
+      block._bridge.hap = false
+    }
+  }
+
+  /**
+   * Toggle the `hap.externalsOnly` flag for a block. Only meaningful when HAP
+   * is already disabled (the toggle is hidden in the UI when HAP is enabled).
+   */
+  public toggleHapExternalsOnly(event: Event, idx: number): void {
+    if (!this.isProtocolExternalsOnlyEnabled) {
+      return
+    }
+    const checked = (event.target as HTMLInputElement).checked
+    this.hapExternalsOnlyBlocks.update(current => ({ ...current, [idx]: checked }))
+
+    const block = this.configBlocks()[idx]
+    if (!block?._bridge) {
+      return
+    }
+    // externalsOnly is only valid when HAP is disabled; write the nested
+    // object form with the current toggle state.
+    if (this.hapEnabledBlocks()[idx] === false) {
+      block._bridge.hap = {
+        enabled: false,
+        ...(checked ? { externalsOnly: true } : {}),
+        ...(this.hapDisableIdentifyingMaterialBlocks()[idx] === true
+          ? { disableIdentifyingMaterial: true }
+          : {}),
+      }
+    }
+  }
+
+  /**
+   * Toggle the `hap.disableIdentifyingMaterial` flag for a block. The option
+   * is independent of HAP enablement and is preserved across HAP and child
+   * bridge disable/enable round-trips.
+   */
+  public toggleHapDisableIdentifyingMaterial(event: Event, idx: number): void {
+    if (!this.isHapDisableIdentifyingMaterialEnabled) {
+      return
+    }
+    const checked = (event.target as HTMLInputElement).checked
+    const block = this.configBlocks()[idx]
+
+    this.hapDisableIdentifyingMaterialBlocks.update(current => ({ ...current, [idx]: checked }))
+
+    if (!block?._bridge) {
+      return
+    }
+
+    const existingHap = block._bridge.hap
+    const hap = typeof existingHap === 'object' && existingHap !== null
+      ? { ...existingHap }
+      : existingHap === false || this.hapEnabledBlocks()[idx] === false
+        ? { enabled: false }
+        : {}
+
+    if (checked) {
+      hap.disableIdentifyingMaterial = true
+    } else {
+      delete hap.disableIdentifyingMaterial
+    }
+
+    if (Object.keys(hap).length > 0) {
+      block._bridge.hap = hap
+    } else {
+      delete block._bridge.hap
+    }
+  }
+
+  /**
+   * Toggle the `matter.externalsOnly` flag for a block. Only meaningful when
+   * Matter is disabled (the toggle is hidden in the UI when Matter is on).
+   *
+   * When toggled on against a child bridge that has never configured matter,
+   * a matter block is auto-created (`{ port, enabled: false, externalsOnly: true }`)
+   * so the user doesn't have to enable-then-disable matter just to reach this
+   * setting. When toggled off again, that auto-created block is removed iff
+   * matter wasn't otherwise engaged in this session (tracked via
+   * `matterBridgeCache`, which is populated on every load and every
+   * `toggleMatterBridge` call).
+   */
+  public async toggleMatterExternalsOnly(event: Event, idx: number): Promise<void> {
+    if (!this.isProtocolExternalsOnlyEnabled) {
+      return
+    }
+    const checked = (event.target as HTMLInputElement).checked
+    const block = this.configBlocks()[idx]
+
+    // Accessory blocks have no matter — sync DOM back and bail.
+    if (block?.accessory) {
+      this.syncCheckboxDom(event, false)
+      this.matterExternalsOnlyBlocks.update(current => ({ ...current, [idx]: false }))
+      return
+    }
+
+    this.matterExternalsOnlyBlocks.update(current => ({ ...current, [idx]: checked }))
+
+    if (!block?._bridge) {
+      return
+    }
+
+    if (checked) {
+      if (!block._bridge.matter) {
+        const port = await this.getUnusedMatterPort()
+        block._bridge.matter = { port, enabled: false, externalsOnly: true }
+      } else {
+        block._bridge.matter.externalsOnly = true
+      }
+    } else {
+      if (!block._bridge.matter) {
+        return
+      }
+      delete block._bridge.matter.externalsOnly
+      // If the matter block exists only because the user toggled externalsOnly
+      // on (matter was never originally configured and was never engaged via
+      // the matter toggle in this session), tearing externalsOnly off tears
+      // the block out too — otherwise we'd leave behind an orphan
+      // `{ port, enabled: false }` matter block the user never asked for.
+      if (!this.matterBridgeCache().has(idx)) {
+        delete block._bridge.matter
+      }
+    }
+  }
+
+  /**
+   * Toggle the Matter disableIpv4 flag for a block. When on, the Matter mDNS
+   * responder for this bridge runs IPv6-only. Only available on Homebridge
+   * >= 2.2.0 (see the `matterDisableIpv4` feature flag) and only shown while
+   * Matter is enabled for the block.
+   */
+  public toggleMatterDisableIpv4(event: Event, idx: number): void {
+    if (!this.isMatterDisableIpv4Enabled) {
+      return
+    }
+    const checked = (event.target as HTMLInputElement).checked
+    const block = this.configBlocks()[idx]
+
+    this.matterDisableIpv4Blocks.update(current => ({ ...current, [idx]: checked }))
+
+    if (!block?._bridge?.matter) {
+      return
+    }
+
+    if (checked) {
+      block._bridge.matter.disableIpv4 = true
+    } else {
+      delete block._bridge.matter.disableIpv4
+    }
+
+    // Keep the cache in sync so disable/enable round-trips preserve the flag
+    this.matterBridgeCache.update((current) => {
+      const existing = current.get(idx)
+      return existing ? new Map(current).set(idx, { ...existing, disableIpv4: checked }) : current
+    })
+  }
+
   public getMatterPortValidationError(index: string): boolean {
     const block = this.configBlocks()[Number(index)]
     const port = block._bridge?.matter?.port
@@ -686,10 +1090,11 @@ export class PluginBridgeComponent implements OnInit {
   public getHapNameValidationError(index: string): boolean {
     const block = this.configBlocks()[Number(index)]
     if (!block._bridge?.name) {
-      return false // Empty is valid
+      return false // empty is valid
     }
 
     const name = block._bridge.name
+
     // HAP name validation: must start and end with letter/number, can contain letters, numbers, spaces, and apostrophes
     // https://github.com/homebridge/HAP-NodeJS/blob/ee41309fd9eac383cdcace39f4f6f6a3d54396f3/src/lib/util/checkName.ts#L12
     return !RE_HAP_NAME_PATTERN.test(name)
@@ -718,7 +1123,26 @@ export class PluginBridgeComponent implements OnInit {
 
     // Check if HAP port conflicts with Matter port on same bridge
     const matterPort = block._bridge?.matter?.port
-    return matterPort && port === matterPort
+    return !!matterPort && port === matterPort
+  }
+
+  /**
+   * The display name of the first bridge whose name or port fails validation.
+   * The disabled Save button needs to say why - the offending bridge may not
+   * even be the one currently on screen (#2892).
+   */
+  public get validationErrorBridgeName(): string | null {
+    const configBlocks = this.configBlocks()
+    const enabledBlocks = this.enabledBlocks()
+
+    for (const [index, block] of configBlocks.entries()) {
+      if (enabledBlocks[index] && block._bridge?.username) {
+        if (this.getHapNameValidationError(index.toString()) || this.getHapPortValidationError(index.toString())) {
+          return block._bridge.name || block.name || block.platform || block.accessory || `#${index + 1}`
+        }
+      }
+    }
+    return null
   }
 
   private normalizeMatterConfig(block: any): void {
@@ -735,6 +1159,47 @@ export class PluginBridgeComponent implements OnInit {
     }
   }
 
+  private normalizeHapConfig(
+    block: any,
+    hapEnabled: boolean | undefined,
+    hapExternalsOnly = false,
+    hapDisableIdentifyingMaterial = false,
+  ): void {
+    if (!block._bridge) {
+      return
+    }
+    if (hapEnabled === false) {
+      if (this.isProtocolExternalsOnlyEnabled || this.isHapDisableIdentifyingMaterialEnabled) {
+        // Nested form for newer Homebridge versions. Optional settings are
+        // written only when explicitly toggled on.
+        block._bridge.hap = {
+          enabled: false,
+          ...(hapExternalsOnly ? { externalsOnly: true } : {}),
+          ...(hapDisableIdentifyingMaterial ? { disableIdentifyingMaterial: true } : {}),
+        }
+      } else {
+        block._bridge.hap = false
+      }
+    } else if (hapDisableIdentifyingMaterial) {
+      block._bridge.hap = { disableIdentifyingMaterial: true }
+    } else {
+      delete block._bridge.hap
+    }
+  }
+
+  // The checkbox uses one-way `[checked]` binding from a signal. When the user
+  // clicks, the browser flips the native `checked` flag before the (change)
+  // handler runs; if the handler then writes the same value back to the
+  // signal, Angular sees no diff and never re-syncs the DOM. Force the DOM
+  // back into the desired state on rejection paths so the toggle matches the
+  // signal.
+  private syncCheckboxDom(event: Event | undefined, checked: boolean): void {
+    const target = event?.target as HTMLInputElement | null | undefined
+    if (target) {
+      target.checked = checked
+    }
+  }
+
   public async save(): Promise<void> {
     const plugin = this.plugin
     if (!plugin) {
@@ -746,11 +1211,28 @@ export class PluginBridgeComponent implements OnInit {
     try {
       const configBlocks = this.configBlocks()
       const matterEnabledBlocks = this.matterEnabledBlocks()
+      const hapEnabledBlocks = this.hapEnabledBlocks()
+      const enabledBlocks = this.enabledBlocks()
 
       // Validate HAP and Matter configs before saving
       for (const [index, block] of configBlocks.entries()) {
-        // HAP validation
-        if (block._bridge?.username) {
+        // At least one protocol must be on for any enabled child bridge — unless
+        // the running Homebridge supports disabling all protocols. Accessory
+        // blocks always use HAP (no Matter alternative), so treat HAP as on for
+        // them even if the signal was never set explicitly — e.g. when an
+        // accessory block is linked to a shared child bridge.
+        const hapOn = block.accessory ? true : !!hapEnabledBlocks[index]
+        if (!this.allowDisableAllProtocols && enabledBlocks[index] && !hapOn && !matterEnabledBlocks[index]) {
+          this.$toastr.error(
+            this.$translate.instant('child_bridge.config.at_least_one_protocol'),
+            this.$translate.instant('toast.title_error'),
+          )
+          this.saveInProgress.set(false)
+          return
+        }
+
+        // HAP validation (only when HAP is enabled for this block)
+        if (block._bridge?.username && hapEnabledBlocks[index] !== false) {
           if (this.getHapNameValidationError(index.toString())) {
             this.$toastr.error(
               this.$translate.instant('plugins.bridge.name_error'),
@@ -788,6 +1270,16 @@ export class PluginBridgeComponent implements OnInit {
 
         // Normalize the matter config (trim strings, remove empty values)
         this.normalizeMatterConfig(block)
+
+        // Normalize HAP into the shape supported by the running Homebridge.
+        // externalsOnly carries through only when HAP is disabled; the
+        // identifying-material preference is independent of enablement.
+        const hapExternalsOnly = this.isProtocolExternalsOnlyEnabled
+          && hapEnabledBlocks[index] === false
+          && this.hapExternalsOnlyBlocks()[index] === true
+        const hapDisableIdentifyingMaterial = this.isHapDisableIdentifyingMaterialEnabled
+          && this.hapDisableIdentifyingMaterialBlocks()[index] === true
+        this.normalizeHapConfig(block, hapEnabledBlocks[index], hapExternalsOnly, hapDisableIdentifyingMaterial)
       }
 
       await this.$api.post(`/config-editor/plugin/${encodeURIComponent(plugin.name)}`, configBlocks)
@@ -820,10 +1312,20 @@ export class PluginBridgeComponent implements OnInit {
       // Check what has changed
       const cronHasChanged = this.hasScheduledRestartCronChanged()
       const hideAlertsChanged = this.hasHideAlertsChanged()
+      const hideChildBridgeSetupChanged = this.hasHideChildBridgeSetupChanged()
       const bridgeConfigChanged = this.hasBridgeConfigChanged()
       const bridgesDeleted = this.deleteBridges().length > 0 || this.deleteMatterBridges().length > 0
-      const nothingChanged = !cronHasChanged && !hideAlertsChanged && !bridgeConfigChanged && !bridgesDeleted
-      const onlyHideAlertsChanged = hideAlertsChanged && !cronHasChanged && !bridgeConfigChanged && !bridgesDeleted
+      const nothingChanged = !cronHasChanged && !hideAlertsChanged && !hideChildBridgeSetupChanged && !bridgeConfigChanged && !bridgesDeleted
+      const onlyHideAlertsChanged = (hideAlertsChanged || hideChildBridgeSetupChanged) && !cronHasChanged && !bridgeConfigChanged && !bridgesDeleted
+
+      // Save the per-plugin "hide set-up recommendation" toggle if it changed
+      if (hideChildBridgeSetupChanged) {
+        try {
+          await this.saveHideChildBridgeSetup()
+        } catch (error) {
+          console.error(error)
+        }
+      }
 
       // Save hide alert settings only for bridges that changed and are not being deleted
       for (const [username, bridgeConfig] of this.bridgeConfigs.entries()) {
@@ -900,6 +1402,7 @@ export class PluginBridgeComponent implements OnInit {
         this.$modal.open(RestartHomebridgeComponent, {
           size: 'lg',
           backdrop: 'static',
+          keyboard: false,
         })
       }
     } catch (error) {
@@ -997,6 +1500,14 @@ export class PluginBridgeComponent implements OnInit {
   }
 
   /**
+   * Toggle hiding of the "set up child bridge" recommendation for this plugin
+   * (will be saved when modal is saved).
+   */
+  public toggleHideChildBridgeSetup(): void {
+    this.hideChildBridgeSetup.update(v => !v)
+  }
+
+  /**
    * Toggle hiding of unpairing alert for a specific bridge protocol (will be saved when modal is saved)
    */
   public toggleHideUnpairing(username: string, protocol: 'hap' | 'matter'): void {
@@ -1090,8 +1601,17 @@ export class PluginBridgeComponent implements OnInit {
   private hasBridgeConfigChanged(): boolean {
     const configBlocks = this.configBlocks()
 
-    // Check if number of config blocks changed
-    if (configBlocks.length !== this.originalBridges().length) {
+    // Compare against the count of UNIQUE bridge usernames currently in the
+    // config blocks. `originalBridges` only stores one entry per unique bridge
+    // (linked accessory blocks share a single bridge), so comparing the raw
+    // `configBlocks.length` to it falsely reports "changed" both for plugins
+    // without any child bridge AND for plugins with linked accessory blocks.
+    const currentBridgeUsernames = new Set(
+      configBlocks
+        .filter(b => b._bridge && b._bridge.username)
+        .map(b => b._bridge.username),
+    )
+    if (currentBridgeUsernames.size !== this.originalBridges().length) {
       return true
     }
 
@@ -1137,6 +1657,22 @@ export class PluginBridgeComponent implements OnInit {
         return true
       }
 
+      // Check HAP disabled state. Both shapes are tolerated:
+      // legacy boolean (`hap === false`) and nested object (`hap.enabled === false`).
+      // Nested HAP options are also part of the persisted state.
+      const isHapDisabled = (h: any) => h === false || (typeof h === 'object' && h !== null && h.enabled === false)
+      const hapExternalsOnly = (h: any) => typeof h === 'object' && h !== null && h.externalsOnly === true
+      const hapDisableIdentifyingMaterial = (h: any) => typeof h === 'object' && h !== null && h.disableIdentifyingMaterial === true
+      if (isHapDisabled(block._bridge.hap) !== isHapDisabled(original.hap)) {
+        return true
+      }
+      if (hapExternalsOnly(block._bridge.hap) !== hapExternalsOnly(original.hap)) {
+        return true
+      }
+      if (hapDisableIdentifyingMaterial(block._bridge.hap) !== hapDisableIdentifyingMaterial(original.hap)) {
+        return true
+      }
+
       // Check Matter configuration
       const hasMatter = !!block._bridge.matter
       const hadMatter = !!original.matter
@@ -1145,6 +1681,9 @@ export class PluginBridgeComponent implements OnInit {
       }
       if (hasMatter && hadMatter) {
         if (block._bridge.matter.port !== original.matter.port) {
+          return true
+        }
+        if (block._bridge.matter.externalsOnly !== original.matter.externalsOnly) {
           return true
         }
       }
@@ -1172,6 +1711,31 @@ export class PluginBridgeComponent implements OnInit {
       }
     }
     return false
+  }
+
+  private hasHideChildBridgeSetupChanged(): boolean {
+    return this.hideChildBridgeSetup() !== this.originalHideChildBridgeSetup
+  }
+
+  private async saveHideChildBridgeSetup(): Promise<void> {
+    const plugin = this.plugin
+    if (!plugin) {
+      return
+    }
+
+    const wantHidden = this.hideChildBridgeSetup()
+    const currentList = this.$settings.env.plugins?.hideChildBridgeSetupFor || []
+    let nextList = [...currentList]
+
+    if (wantHidden && !nextList.includes(plugin.name)) {
+      nextList = [...nextList, plugin.name].sort((a, b) => a.localeCompare(b))
+    } else if (!wantHidden) {
+      nextList = nextList.filter(x => x !== plugin.name)
+    }
+
+    await this.$api.put('/config-editor/ui/plugins/hide-child-bridge-setup-for', { body: nextList })
+    this.$settings.setEnvItem('plugins.hideChildBridgeSetupFor', nextList)
+    this.originalHideChildBridgeSetup = wantHidden
   }
 
   /**
@@ -1207,7 +1771,10 @@ export class PluginBridgeComponent implements OnInit {
 
     try {
       await this.$api.put(endpoint, { value })
-      this.updateLocalBridgeConfig(normalizedUsername, { hideHapAlert: value })
+      this.updateLocalBridgeConfig(
+        normalizedUsername,
+        protocol === 'hap' ? { hideHapAlert: value } : { hideMatterAlert: value },
+      )
     } catch (error) {
       console.error(`Failed to update hide ${protocol} alert:`, error)
       throw error

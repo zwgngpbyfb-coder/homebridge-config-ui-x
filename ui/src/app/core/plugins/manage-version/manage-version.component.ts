@@ -1,6 +1,7 @@
 import type { VersionData } from '@/app/core/plugins/manage-plugins.interfaces'
 
-import { ChangeDetectionStrategy, Component, inject, OnInit, signal } from '@angular/core'
+import { ChangeDetectionStrategy, Component, DestroyRef, inject, OnInit, signal } from '@angular/core'
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop'
 import { FormControl, FormsModule, ReactiveFormsModule } from '@angular/forms'
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap/modal'
 import { TranslatePipe, TranslateService } from '@ngx-translate/core'
@@ -8,6 +9,7 @@ import { ToastrService } from 'ngx-toastr'
 import { debounceTime } from 'rxjs/operators'
 import { rcompare } from 'semver'
 
+import { PluginsCacheService } from '@/app/core/caching/plugins-cache.service'
 import { ApiService } from '@/app/core/communication/api.service'
 import { MANAGE_VERSION_MODAL_DATA } from '@/app/core/modal-data-tokens'
 import { HomebridgeUpdatePolicy } from '@/app/core/settings.interfaces'
@@ -29,10 +31,12 @@ export class ManageVersionComponent implements OnInit {
   // Injected dependencies
   private $activeModal = inject(NgbActiveModal)
   private $api = inject(ApiService)
+  private $pluginsCache = inject(PluginsCacheService)
   private $settings = inject(SettingsService)
   private $toastr = inject(ToastrService)
   private $translate = inject(TranslateService)
   private modalData = inject(MANAGE_VERSION_MODAL_DATA)
+  private destroyRef = inject(DestroyRef)
 
   // Public properties for component use
   public plugin = this.modalData.plugin
@@ -70,7 +74,7 @@ export class ManageVersionComponent implements OnInit {
     const currentPref = this.getCurrentUpdatePreference()
     this.updatePreferenceControl.setValue(currentPref)
     this.updatePreferenceControl.valueChanges
-      .pipe(debounceTime(500))
+      .pipe(debounceTime(500), takeUntilDestroyed(this.destroyRef))
       .subscribe((value: HomebridgeUpdatePolicy | null) => {
         if (value !== null) {
           void this.updatePreference(value)
@@ -130,18 +134,12 @@ export class ManageVersionComponent implements OnInit {
       // Update based on package type
       if (plugin.name === 'homebridge') {
         // Use new unified policy
-        await this.$api.put('/config-editor/ui', {
-          key: 'homebridgeUpdatePolicy',
-          value,
-        })
+        await this.$api.patch('/config-editor/ui', { homebridgeUpdatePolicy: value })
         this.$settings.env.homebridgeUpdatePolicy = value
         await this.$api.post('/plugins/clear-cache', {})
       } else if (plugin.name === 'homebridge-config-ui-x') {
         // Use new unified policy
-        await this.$api.put('/config-editor/ui', {
-          key: 'homebridgeUiUpdatePolicy',
-          value,
-        })
+        await this.$api.patch('/config-editor/ui', { homebridgeUiUpdatePolicy: value })
         this.$settings.env.homebridgeUiUpdatePolicy = value
         await this.$api.post('/plugins/clear-cache', {})
       } else {
@@ -166,16 +164,17 @@ export class ManageVersionComponent implements OnInit {
         await this.$api.put('/config-editor/ui/plugins/hide-updates-for', {
           body: hideList,
         })
-        await this.$api.put('/config-editor/ui', {
-          key: 'plugins.showBetasFor',
-          value: betaList,
-        })
+        await this.$api.patch('/config-editor/ui', { 'plugins.showBetasFor': betaList })
         this.$settings.setEnvItem('plugins.hideUpdatesFor', hideList)
         this.$settings.setEnvItem('plugins.showBetasFor', betaList)
 
         // Clear cache for regular plugins too
         await this.$api.post('/plugins/clear-cache', {})
       }
+
+      // Server-side plugin metadata was cleared above, so drop the
+      // frontend cache so the next /plugins call re-fetches.
+      this.$pluginsCache.invalidate()
 
       // Trigger refreshes
       const onRefresh = this.onRefreshPluginList

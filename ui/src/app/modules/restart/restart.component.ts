@@ -5,6 +5,7 @@ import { TranslatePipe, TranslateService } from '@ngx-translate/core'
 import { ToastrService } from 'ngx-toastr'
 import { timer } from 'rxjs'
 
+import { TtlCacheService } from '@/app/core/caching/ttl-cache.service'
 import { ApiService } from '@/app/core/communication/api.service'
 import { IoNamespace, WsService } from '@/app/core/communication/ws.service'
 import { HomebridgeStatusResponse } from '@/app/core/server.interfaces'
@@ -23,6 +24,7 @@ import { SettingsService } from '@/app/core/ui/settings.service'
 export class RestartComponent implements OnInit, OnDestroy {
   // Injected dependencies
   private $api = inject(ApiService)
+  private $cache = inject(TtlCacheService)
   private $router = inject(Router)
   private $settings = inject(SettingsService)
   private $toastr = inject(ToastrService)
@@ -48,23 +50,25 @@ export class RestartComponent implements OnInit, OnDestroy {
   public ngOnInit(): void {
     this.io = this.$ws.connectToNamespace('status')
 
-    // Subscribe for reconnections
-    this.io.connected!.subscribe(() => {
-      this.io.socket.emit('monitor-server-status')
-      this.$settings.getAppSettings().catch(() => { /* do nothing */ })
-    })
-
-    // Check if already connected and initialize immediately
-    if (this.io.socket.connected) {
-      this.io.socket.emit('monitor-server-status')
-      this.$settings.getAppSettings().catch(() => { /* do nothing */ })
-    }
+    // Subscribe for reconnections. Bound to the component lifecycle —
+    // the user can navigate away before the reconnect arrives (closing
+    // the restart tab mid-restart) and without takeUntilDestroyed the
+    // callback would fire on a destroyed component closure.
+    this.io.connected!
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe(() => {
+        this.io.socket.emit('monitor-server-status')
+        this.$settings.getAppSettings().catch(() => { /* do nothing */ })
+      })
 
     // Set up socket listener for homebridge status updates
     this.io.socket.on('homebridge-status', (data: HomebridgeStatusResponse) => {
       if (this.statusCheckActive()) {
         this.uiOnline.set(true)
         if (data.status === 'ok' || data.status === 'pending') {
+          // Latch so further `homebridge-status` events don't re-toast
+          // while router navigation is in flight (screen readers re-read).
+          this.statusCheckActive.set(false)
           this.$toastr.success(this.$translate.instant('restart.toast_server_restarted'), this.$translate.instant('toast.title_success'))
           void this.$router.navigate(['/'])
         }
@@ -100,6 +104,7 @@ export class RestartComponent implements OnInit, OnDestroy {
     // Perform the restart
     try {
       const data = await this.$api.put('/server/restart', {})
+      this.$cache.invalidateAll()
       this.resp.set(data)
       this.checkIfServerUp()
       if (!data.restartingUI) {

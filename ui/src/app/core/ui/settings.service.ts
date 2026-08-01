@@ -9,6 +9,7 @@ import { Subject } from 'rxjs'
 import { first, takeUntil } from 'rxjs/operators'
 
 import { ApiService } from '@/app/core/communication/api.service'
+import { RestartToastComponent } from '@/app/core/components/restart-toast/restart-toast.component'
 import { AppSettingsInterface, EnvInterface } from '@/app/core/settings.interfaces'
 
 @Injectable({
@@ -114,7 +115,7 @@ export class SettingsService {
       theme = this.defaultTheme
 
       // Save the new property to the config file
-      this.$api.put('/config-editor/ui', { key: 'theme', value: theme })
+      this.$api.patch('/config-editor/ui', { theme })
         .catch(error => console.error('Error saving setTheme:', error))
     }
 
@@ -175,10 +176,12 @@ export class SettingsService {
             iframeBody.style.color = '#000000 !important'
           }
 
-          // Notify iframe Angular app
+          // Theme update is a non-sensitive payload; use '*' as targetOrigin
+          // so cross-origin plugin iframes (which the same-origin string
+          // would silently skip) also receive it.
           iframe.contentWindow?.postMessage(
             { type: 'theme-update', isDark: this.actualLightingMode === 'dark', theme },
-            window.location.origin,
+            '*',
           )
         }
       } catch (e) {
@@ -198,8 +201,18 @@ export class SettingsService {
   public setLang(lang: string) {
     if (lang) {
       this.$translate.use(lang)
+      try {
+        window.localStorage.setItem('uix.lang', lang)
+      } catch {
+        // Some private-browsing modes block localStorage writes; ignore.
+      }
     } else {
       lang = 'auto'
+      try {
+        window.localStorage.removeItem('uix.lang')
+      } catch {
+        // ignored
+      }
     }
     this.env.lang = lang
   }
@@ -289,6 +302,40 @@ export class SettingsService {
    */
   public isFeatureEnabled(featureKey: string): boolean {
     return this.env.featureFlags?.[featureKey] ?? false
+  }
+
+  /**
+   * Show the "changes saved — restart required" toast.
+   *
+   * Uses the accessible RestartToastComponent: an announced message plus a
+   * focusable Restart button and Close button for keyboard/screen-reader users
+   * (clicking elsewhere on the toast does nothing). Shared by the settings and
+   * backup pages so both behave identically and stay accessible. The toast is a
+   * singleton — repeat calls while one is already showing are no-ops.
+   */
+  public showRestartToast(): void {
+    if (this.restartToastRef) {
+      return
+    }
+
+    this.restartToastRef = this.$toastr.info(
+      this.$translate.instant('settings.changes.saved'),
+      this.$translate.instant('menu.hbrestart.title'),
+      {
+        toastComponent: RestartToastComponent,
+        // Extra class so the cursor override (only the buttons are clickable,
+        // not the whole toast) can be scoped to this toast — see toastr.scss.
+        toastClass: 'ngx-toastr hb-restart-toast',
+        timeOut: 0,
+        tapToDismiss: false,
+        disableTimeOut: true,
+        positionClass: 'toast-bottom-right',
+      },
+    )
+
+    this.restartToastRef.onHidden?.subscribe(() => {
+      this.restartToastRef = null
+    })
   }
 
   // Terminal configuration constants

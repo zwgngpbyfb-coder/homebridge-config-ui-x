@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, DestroyRef, ElementRef, inject, OnDestroy, OnInit, signal, viewChild } from '@angular/core'
+import { ChangeDetectionStrategy, Component, DestroyRef, ElementRef, inject, input, OnDestroy, OnInit, signal, viewChild } from '@angular/core'
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop'
 import { TranslatePipe } from '@ngx-translate/core'
 import { Subject } from 'rxjs'
@@ -6,6 +6,7 @@ import { Subject } from 'rxjs'
 import { IoNamespace, WsService } from '@/app/core/communication/ws.service'
 import { QrcodeComponent } from '@/app/core/components/qrcode/qrcode.component'
 import { HomebridgeStatusResponse } from '@/app/core/server.interfaces'
+import { Widget } from '@/app/modules/status/widgets/widgets.interfaces'
 
 @Component({
   selector: 'app-hap-qrcode-widget',
@@ -23,9 +24,21 @@ export class HapQrcodeWidgetComponent implements OnInit, OnDestroy {
   private destroyRef = inject(DestroyRef)
   private $ws = inject(WsService)
 
+  // Inputs (set by the dashboard's dynamic widget loader via setInput)
+  public readonly widget = input.required<Widget>()
+
   // Signals
   readonly pincodeElement = viewChild<ElementRef>('pincode')
   readonly qrcodeContainerElement = viewChild<ElementRef>('qrcodecontainer')
+  public readonly enabled = signal<boolean>(true)
+  /**
+   * True when the main bridge is in HAP externalsOnly mode — the bridge
+   * accessory itself isn't published, but plugins may still publish external
+   * HAP accessories. The widget hides the QR/PIN and shows an externalsOnly
+   * notice instead, since there's no main bridge to pair.
+   */
+  public readonly externalsOnly = signal<boolean>(false)
+  public readonly loading = signal<boolean>(true)
   public readonly paired = signal<boolean>(false)
   public readonly pin = signal<string>('')
   public readonly setupUri = signal<string | null>(null)
@@ -41,12 +54,8 @@ export class HapQrcodeWidgetComponent implements OnInit, OnDestroy {
     this.io = this.$ws.getExistingNamespace('status')
 
     this.statusHandler = (data: HomebridgeStatusResponse) => {
-      this.pin.set(data.pin)
-      this.paired.set(data.paired)
-
-      if (data.setupUri) {
-        this.setupUri.set(data.setupUri)
-      }
+      this.applyHapStatus(data)
+      requestAnimationFrame(() => this.resizeQrCode())
     }
 
     this.io.socket.on('homebridge-status', this.statusHandler)
@@ -62,6 +71,28 @@ export class HapQrcodeWidgetComponent implements OnInit, OnDestroy {
     }
   }
 
+  private applyHapStatus(data: HomebridgeStatusResponse): void {
+    // HAP defaults to enabled when the status payload doesn't carry the flag.
+    // externalsOnly is only meaningful when the bridge accessory is not being
+    // published — in that mode we hide the QR/PIN since there's nothing to pair.
+    const hapEnabled = data.hap ? data.hap.enabled : true
+    const externalsOnly = data.hap?.externalsOnly === true
+    this.enabled.set(hapEnabled)
+    this.externalsOnly.set(externalsOnly)
+    if (hapEnabled && !externalsOnly) {
+      this.pin.set(data.pin)
+      this.paired.set(data.paired)
+      if (data.setupUri) {
+        this.setupUri.set(data.setupUri)
+      }
+    } else {
+      this.pin.set('')
+      this.paired.set(false)
+      this.setupUri.set(null)
+    }
+    this.loading.set(false)
+  }
+
   public ngOnDestroy(): void {
     if (this.io && this.statusHandler) {
       this.io.socket.off('homebridge-status', this.statusHandler)
@@ -69,11 +100,6 @@ export class HapQrcodeWidgetComponent implements OnInit, OnDestroy {
   }
 
   private resizeQrCode(): void {
-    // Don't resize until we have data to display
-    if (!this.setupUri()) {
-      return
-    }
-
     const containerHeight = (this.qrcodeContainerElement()!.nativeElement as HTMLElement).offsetHeight
     const containerWidth = (this.qrcodeContainerElement()!.nativeElement as HTMLElement).offsetWidth
     const pinCodeHeight = (this.pincodeElement()!.nativeElement as HTMLElement).offsetHeight
@@ -87,12 +113,12 @@ export class HapQrcodeWidgetComponent implements OnInit, OnDestroy {
 
   private getPairingPin(): void {
     this.io.request('get-homebridge-pairing-pin')
-      .subscribe((data) => {
-        this.pin.set(data.pin)
-        this.setupUri.set(data.setupUri)
-        this.paired.set(data.paired)
-        // Resize after data is set and DOM updates
-        requestAnimationFrame(() => this.resizeQrCode())
+      .subscribe({
+        next: (data) => {
+          this.applyHapStatus(data)
+          // Resize after data is set and DOM updates
+          requestAnimationFrame(() => this.resizeQrCode())
+        },
       })
   }
 }

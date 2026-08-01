@@ -1,4 +1,5 @@
 import type { NetworkAdapterAvailable, NetworkAdapterSelected } from '@/app/modules/settings/settings.interfaces'
+import type { WritableSignal } from '@angular/core'
 
 import { TitleCasePipe } from '@angular/common'
 import { afterNextRender, ChangeDetectionStrategy, ChangeDetectorRef, Component, createEnvironmentInjector, DestroyRef, ElementRef, EnvironmentInjector, inject, OnInit, runInInjectionContext, signal, viewChild } from '@angular/core'
@@ -18,6 +19,7 @@ import { SpinnerComponent } from '@/app/core/components/spinner/spinner.componen
 import { ACCESSORY_CONTROL_LISTS_MODAL_DATA, CONFIRM_MODAL_DATA, NETWORK_INTERFACES_MODAL_DATA, REMOVE_INDIVIDUAL_ACCESSORIES_MODAL_DATA } from '@/app/core/modal-data-tokens'
 import { RE_CRON_FIELD, RE_HAP_NAME_PATTERN, RE_WHITESPACE_SINGLE } from '@/app/core/regex.constants'
 import { SettingsService } from '@/app/core/ui/settings.service'
+import { HttpErrorService } from '@/app/core/utilities/http-error.service'
 import { TerminalService } from '@/app/core/utilities/terminal.service'
 import { AccessoryControlListsComponent } from '@/app/modules/settings/accessory-control-lists/accessory-control-lists.component'
 import { BackupComponent } from '@/app/modules/settings/backup/backup.component'
@@ -52,6 +54,7 @@ export class SettingsComponent implements OnInit {
   private injector = inject(EnvironmentInjector)
   private cdr = inject(ChangeDetectorRef)
   private $api = inject(ApiService)
+  private $errors = inject(HttpErrorService)
   private $modal = inject(NgbModal)
   private $notification = inject(NotificationService)
   private $router = inject(Router)
@@ -72,6 +75,7 @@ export class SettingsComponent implements OnInit {
     display: true,
     startup: true,
     network: true,
+    hap: true,
     matter: true,
     security: true,
     terminal: true,
@@ -127,10 +131,15 @@ export class SettingsComponent implements OnInit {
       'setting-ui-port-network',
       'setting-port-overview',
     ],
+    hap: [
+      'setting-hap-enabled',
+      'setting-hap-disable-identifying-material',
+    ],
     matter: [
       'setting-matter-enabled',
       'setting-matter-port',
       'setting-matter-port-range',
+      'setting-matter-disable-ipv4',
     ],
     terminal: [
       'setting-terminal-log-max',
@@ -169,6 +178,20 @@ export class SettingsComponent implements OnInit {
   public platform = this.$settings.env.platform
   public enableTerminalAccess = this.$settings.env.enableTerminalAccess
   public isMatterSupported = this.$settings.isFeatureEnabled('matterSupport')
+  // When false (older Homebridge), at least one of HAP/Matter must stay enabled.
+  public allowDisableAllProtocols = this.$settings.isFeatureEnabled('disableAllProtocols')
+  // When true (Homebridge >= 2.0.3-beta.22), disabling Matter is non-destructive
+  // (matter.enabled=false, storage kept) rather than a teardown.
+  public allowMatterDisableInPlace = this.$settings.isFeatureEnabled('matterDisableInPlace')
+  // When true (Homebridge >= 2.0.3-beta.26), HAP config uses the nested object
+  // form and both HAP and Matter expose an externalsOnly toggle.
+  public isProtocolExternalsOnlyEnabled = this.$settings.isFeatureEnabled('protocolExternalsOnly')
+  // When true (Homebridge >= 2.2.0), Matter exposes a disableIpv4 toggle that
+  // makes the Matter mDNS responder IPv6-only.
+  public isMatterDisableIpv4Enabled = this.$settings.isFeatureEnabled('matterDisableIpv4')
+  // When true (Homebridge >= 2.2.2-beta.0), HAP exposes a toggle that disables
+  // username-derived identifying material in bridge and mDNS service names.
+  public isHapDisableIdentifyingMaterialEnabled = this.$settings.isFeatureEnabled('hapDisableIdentifyingMaterial')
   public isPwa = Boolean(isStandalonePWA())
 
   public readonly hbNameIsInvalid = signal(false)
@@ -275,7 +298,9 @@ export class SettingsComponent implements OnInit {
   public readonly uiAuthIsSaving = signal(false)
   public uiAuthFormControl = new UntypedFormControl(true)
 
-  public readonly uiSessionTimeoutIsInvalid = signal(false)
+  public readonly uiSessionTimeoutDaysIsInvalid = signal(false)
+  public readonly uiSessionTimeoutHoursIsInvalid = signal(false)
+  public readonly uiSessionTimeoutMinutesIsInvalid = signal(false)
   public readonly uiSessionTimeoutIsSaving = signal(false)
   public uiSessionTimeoutDaysFormControl = new FormControl(0)
   public uiSessionTimeoutHoursFormControl = new FormControl(8)
@@ -323,8 +348,19 @@ export class SettingsComponent implements OnInit {
   public readonly scheduledRestartCronIsSaving = signal(false)
   public scheduledRestartCronFormControl = new FormControl('')
 
+  public readonly hapEnabledIsSaving = signal(false)
+  public hapEnabledFormControl = new FormControl(true)
+  // externalsOnly is only meaningful when HAP is disabled. The toggle is
+  // hidden in the UI when hapEnabledFormControl.value === true.
+  public readonly hapExternalsOnlyIsSaving = signal(false)
+  public hapExternalsOnlyFormControl = new FormControl(false)
+  public readonly hapDisableIdentifyingMaterialIsSaving = signal(false)
+  public hapDisableIdentifyingMaterialFormControl = new FormControl(false)
+
   public readonly matterEnabledIsSaving = signal(false)
   public matterEnabledFormControl = new FormControl(false)
+  public readonly matterExternalsOnlyIsSaving = signal(false)
+  public matterExternalsOnlyFormControl = new FormControl(false)
 
   public readonly matterPortIsInvalid = signal(false)
   public readonly matterPortIsSaving = signal(false)
@@ -338,12 +374,15 @@ export class SettingsComponent implements OnInit {
   public readonly matterEndPortIsSaving = signal(false)
   public matterEndPortFormControl = new FormControl(0)
 
+  public readonly matterDisableIpv4IsSaving = signal(false)
+  public matterDisableIpv4FormControl = new FormControl(false)
+
   // Other properties
   // Cache for Matter config values (in-memory only, for restoring after accidental disable)
-  private matterConfigCache: { port?: number } = {}
-  public readonly linkDebug = '<a href="https://github.com/homebridge/homebridge-config-ui-x/wiki/Debug-Common-Values" target="_blank" rel="noopener noreferrer"><i class="fa fa-external-link-alt primary-text"></i></a>'
-  public readonly linkRaspbianSsl = '<a href="https://github.com/homebridge/homebridge-raspbian-image/wiki/SSL-HTTPS-Access" target="_blank" rel="noopener noreferrer"><i class="fa fa-external-link-alt primary-text"></i></a>'
-  public readonly linkCron = '<a href="https://crontab.guru/" target="_blank" rel="noopener noreferrer"><i class="fa fa-external-link-alt primary-text"></i></a>'
+  private matterConfigCache: { port?: number, disableIpv4?: boolean } = {}
+  public readonly linkDebug = '<a href="https://github.com/homebridge/homebridge-config-ui-x/wiki/Debug-Common-Values" target="_blank" rel="noopener noreferrer"><i class="fas fa-up-right-from-square primary-text"></i></a>'
+  public readonly linkRaspbianSsl = '<a href="https://github.com/homebridge/homebridge-raspbian-image/wiki/SSL-HTTPS-Access" target="_blank" rel="noopener noreferrer"><i class="fas fa-up-right-from-square primary-text"></i></a>'
+  public readonly linkCron = '<a href="https://crontab.guru/" target="_blank" rel="noopener noreferrer"><i class="fas fa-up-right-from-square primary-text"></i></a>'
 
   public toggleSearch(): void {
     this.showSearchBar.update(current => !current)
@@ -437,7 +476,15 @@ export class SettingsComponent implements OnInit {
     }
 
     if (!this.matterEnabledFormControl.value) {
-      unavailable.push('setting-matter-port', 'setting-matter-port-range')
+      unavailable.push('setting-matter-port', 'setting-matter-port-range', 'setting-matter-disable-ipv4')
+    }
+
+    if (!this.isMatterDisableIpv4Enabled) {
+      unavailable.push('setting-matter-disable-ipv4')
+    }
+
+    if (!this.isHapDisableIdentifyingMaterialEnabled) {
+      unavailable.push('setting-hap-disable-identifying-material')
     }
 
     if (!(this.hbLogSizeFormControl.value! > 0)) {
@@ -488,6 +535,7 @@ export class SettingsComponent implements OnInit {
       display: this.$translate.instant('settings.general.title_display'),
       startup: this.$translate.instant('settings.title_startup_options'),
       network: this.$translate.instant('settings.network.title_network'),
+      hap: `${this.$translate.instant('settings.hap.title')} ${this.$translate.instant('settings.hap.desc')}`,
       matter: `${this.$translate.instant('settings.matter.title')} ${this.$translate.instant('settings.matter.desc')}`,
       terminal: this.$translate.instant('settings.network.title_terminal'),
       security: this.$translate.instant('settings.network.title_security'),
@@ -542,10 +590,15 @@ export class SettingsComponent implements OnInit {
       'setting-ui-port-network': this.$translate.instant('settings.network.port_ui'),
       'setting-port-overview': this.$translate.instant('settings.ports.title'),
 
+      // HAP section
+      'setting-hap-enabled': `${this.$translate.instant('common.labels.enabled')} ${this.$translate.instant('settings.hap.enabled_desc')}`,
+      'setting-hap-disable-identifying-material': `${this.$translate.instant('settings.hap.disable_identifying_material')} ${this.$translate.instant('settings.hap.disable_identifying_material_desc')}`,
+
       // Matter section
       'setting-matter-enabled': `${this.$translate.instant('common.labels.enabled')} ${this.$translate.instant('settings.matter.enabled_desc')}`,
       'setting-matter-port': `${this.$translate.instant('settings.matter.port')} ${this.$translate.instant('settings.matter.port_desc')}`,
       'setting-matter-port-range': `${this.$translate.instant('settings.network.port_range')} ${this.$translate.instant('settings.matter.port_range_desc')}`,
+      'setting-matter-disable-ipv4': `${this.$translate.instant('settings.matter.disable_ipv4')} ${this.$translate.instant('settings.matter.disable_ipv4_desc')}`,
 
       // Terminal section
       'setting-terminal-log-max': this.$translate.instant('settings.terminal.log_max'),
@@ -827,6 +880,7 @@ export class SettingsComponent implements OnInit {
       .subscribe(value => this.scheduledRestartCronSave(value!))
 
     await this.initMatterSettings()
+    await this.initHapSettings()
 
     this.loading.set(false)
   }
@@ -865,7 +919,7 @@ export class SettingsComponent implements OnInit {
       this.uiSslTypeFormControl.patchValue(newSslType, { emitEvent: false })
       this.cdr.detectChanges()
       // Show the global restart toast since SSL changes require a restart
-      this.showRestartToast()
+      this.$settings.showRestartToast()
     } catch (error: any) {
       // Modal was dismissed without saving, do nothing
     }
@@ -908,11 +962,11 @@ export class SettingsComponent implements OnInit {
       })
 
       await ref.result
-      this.showRestartToast()
+      this.$settings.showRestartToast()
     } catch (error: any) {
       if (error !== 'Dismiss') {
         console.error(error)
-        this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+        this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       }
     }
   }
@@ -958,11 +1012,11 @@ export class SettingsComponent implements OnInit {
       const adapters: string[] = await ref.result
       this.buildBridgeNetworkAdapterList(adapters)
       await this.$api.put('/server/network-interfaces/bridge', { adapters })
-      this.showRestartToast()
+      this.$settings.showRestartToast()
     } catch (error: any) {
       if (error !== 'Dismiss') {
         console.error(error)
-        this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+        this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       }
     }
   }
@@ -1008,7 +1062,7 @@ export class SettingsComponent implements OnInit {
         .subscribe(value => this.hbEnvNodeSave(value!))
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
     }
   }
 
@@ -1027,7 +1081,7 @@ export class SettingsComponent implements OnInit {
       }
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
     }
   }
 
@@ -1064,13 +1118,68 @@ export class SettingsComponent implements OnInit {
       .subscribe(port => this.hbEndPortSave(port!))
   }
 
+  // Pending-changes buffer for UI config writes — when several form fields
+  // settle around the same time we coalesce their saves into one
+  // PATCH /config-editor/ui (one disk write) instead of issuing one PUT per
+  // field. The promise returned to each caller resolves when the next flush
+  // completes so per-field "isSaving" indicators stay accurate.
+  private pendingUiChanges = new Map<string, unknown>()
+  private pendingUiFlushTimer: ReturnType<typeof setTimeout> | null = null
+  private pendingUiFlush: { promise: Promise<void>, resolve: () => void, reject: (error: any) => void } | null = null
+  private static readonly UI_FLUSH_COALESCE_MS = 150
+
   private async saveUiSettingChange(key: string, value: unknown): Promise<void> {
-    // Save the new property to the config file
     try {
-      await this.$api.put('/config-editor/ui', { key, value })
+      await this.queueUiSettingChange(key, value)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
+    }
+  }
+
+  private queueUiSettingChange(key: string, value: unknown): Promise<void> {
+    this.pendingUiChanges.set(key, value)
+
+    if (!this.pendingUiFlush) {
+      let resolve!: () => void
+      let reject!: (error: any) => void
+      const promise = new Promise<void>((res, rej) => {
+        resolve = res
+        reject = rej
+      })
+      this.pendingUiFlush = { promise, resolve, reject }
+    }
+
+    if (this.pendingUiFlushTimer) {
+      clearTimeout(this.pendingUiFlushTimer)
+    }
+    this.pendingUiFlushTimer = setTimeout(
+      () => void this.flushPendingUiChanges(),
+      SettingsComponent.UI_FLUSH_COALESCE_MS,
+    )
+
+    return this.pendingUiFlush.promise
+  }
+
+  private async flushPendingUiChanges(): Promise<void> {
+    if (this.pendingUiFlushTimer) {
+      clearTimeout(this.pendingUiFlushTimer)
+      this.pendingUiFlushTimer = null
+    }
+    if (this.pendingUiChanges.size === 0 || !this.pendingUiFlush) {
+      return
+    }
+
+    const payload = Object.fromEntries(this.pendingUiChanges)
+    const flush = this.pendingUiFlush
+    this.pendingUiChanges = new Map()
+    this.pendingUiFlush = null
+
+    try {
+      await this.$api.patch('/config-editor/ui', payload)
+      flush.resolve()
+    } catch (error) {
+      flush.reject(error)
     }
   }
 
@@ -1090,7 +1199,7 @@ export class SettingsComponent implements OnInit {
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.hbNameIsSaving.set(false)
     }
   }
@@ -1105,7 +1214,7 @@ export class SettingsComponent implements OnInit {
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiLangIsSaving.set(false)
     }
   }
@@ -1133,7 +1242,7 @@ export class SettingsComponent implements OnInit {
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiThemeIsSaving.set(false)
       this.isThemeTransitioning.set(false)
     }
@@ -1162,7 +1271,7 @@ export class SettingsComponent implements OnInit {
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiLightIsSaving.set(false)
       this.isThemeTransitioning.set(false)
     }
@@ -1176,7 +1285,7 @@ export class SettingsComponent implements OnInit {
       window.location.reload()
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiMenuIsSaving.set(false)
     }
   }
@@ -1191,7 +1300,7 @@ export class SettingsComponent implements OnInit {
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiTempIsSaving.set(false)
     }
   }
@@ -1242,7 +1351,7 @@ export class SettingsComponent implements OnInit {
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiTerminalPersistenceIsSaving.set(false)
     }
   }
@@ -1257,7 +1366,7 @@ export class SettingsComponent implements OnInit {
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiTerminalHideWarningIsSaving.set(false)
     }
   }
@@ -1278,7 +1387,7 @@ export class SettingsComponent implements OnInit {
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiTerminalBufferSizeIsSaving.set(false)
     }
   }
@@ -1293,7 +1402,7 @@ export class SettingsComponent implements OnInit {
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiTerminalFontSizeIsSaving.set(false)
     }
   }
@@ -1308,7 +1417,7 @@ export class SettingsComponent implements OnInit {
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiTerminalFontWeightIsSaving.set(false)
     }
   }
@@ -1323,7 +1432,7 @@ export class SettingsComponent implements OnInit {
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiTerminalLightingModeIsSaving.set(false)
     }
   }
@@ -1342,15 +1451,15 @@ export class SettingsComponent implements OnInit {
         this.hbDebugIsSaving.set(false)
         this.$api.put('/platform-tools/hb-service/set-full-service-restart-flag', {})
           .catch(error => console.error(error))
-          .finally(() => this.showRestartToast())
+          .finally(() => this.$settings.showRestartToast())
           .catch((error) => {
             console.error(error)
-            this.showRestartToast()
+            this.$settings.showRestartToast()
           })
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.hbDebugIsSaving.set(false)
     }
   }
@@ -1369,15 +1478,15 @@ export class SettingsComponent implements OnInit {
         this.hbInsecureIsSaving.set(false)
         this.$api.put('/platform-tools/hb-service/set-full-service-restart-flag', {})
           .catch(error => console.error(error))
-          .finally(() => this.showRestartToast())
+          .finally(() => this.$settings.showRestartToast())
           .catch((error) => {
             console.error(error)
-            this.showRestartToast()
+            this.$settings.showRestartToast()
           })
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.hbInsecureIsSaving.set(false)
     }
   }
@@ -1397,15 +1506,15 @@ export class SettingsComponent implements OnInit {
         this.hbKeepIsSaving.set(false)
         this.$api.put('/platform-tools/hb-service/set-full-service-restart-flag', {})
           .catch(error => console.error(error))
-          .finally(() => this.showRestartToast())
+          .finally(() => this.$settings.showRestartToast())
           .catch((error) => {
             console.error(error)
-            this.showRestartToast()
+            this.$settings.showRestartToast()
           })
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.hbKeepIsSaving.set(false)
     }
   }
@@ -1424,15 +1533,15 @@ export class SettingsComponent implements OnInit {
         this.hbEnvDebugIsSaving.set(false)
         this.$api.put('/platform-tools/hb-service/set-full-service-restart-flag', {})
           .catch(error => console.error(error))
-          .finally(() => this.showRestartToast())
+          .finally(() => this.$settings.showRestartToast())
           .catch((error) => {
             console.error(error)
-            this.showRestartToast()
+            this.$settings.showRestartToast()
           })
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.hbEnvDebugIsSaving.set(false)
     }
   }
@@ -1451,15 +1560,15 @@ export class SettingsComponent implements OnInit {
         this.hbEnvNodeIsSaving.set(false)
         this.$api.put('/platform-tools/hb-service/set-full-service-restart-flag', {})
           .catch(error => console.error(error))
-          .finally(() => this.showRestartToast())
+          .finally(() => this.$settings.showRestartToast())
           .catch((error) => {
             console.error(error)
-            this.showRestartToast()
+            this.$settings.showRestartToast()
           })
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.hbEnvNodeIsSaving.set(false)
     }
   }
@@ -1483,11 +1592,11 @@ export class SettingsComponent implements OnInit {
       this.hbLogSizeIsInvalid.set(false)
       setTimeout(() => {
         this.hbLogSizeIsSaving.set(false)
-        this.showRestartToast()
+        this.$settings.showRestartToast()
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.hbLogSizeIsSaving.set(false)
     }
   }
@@ -1505,11 +1614,11 @@ export class SettingsComponent implements OnInit {
       this.hbLogTruncateIsInvalid.set(false)
       setTimeout(() => {
         this.hbLogTruncateIsSaving.set(false)
-        this.showRestartToast()
+        this.$settings.showRestartToast()
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.hbLogTruncateIsSaving.set(false)
     }
   }
@@ -1520,11 +1629,11 @@ export class SettingsComponent implements OnInit {
       await this.$api.put('/server/mdns-advertiser', { advertiser: value })
       setTimeout(() => {
         this.hbMDnsIsSaving.set(false)
-        this.showRestartToast()
+        this.$settings.showRestartToast()
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.hbMDnsIsSaving.set(false)
     }
   }
@@ -1541,11 +1650,11 @@ export class SettingsComponent implements OnInit {
       this.hbPortIsInvalid.set(false)
       setTimeout(() => {
         this.hbPortIsSaving.set(false)
-        this.showRestartToast()
+        this.$settings.showRestartToast()
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.hbPortIsSaving.set(false)
     }
   }
@@ -1566,11 +1675,11 @@ export class SettingsComponent implements OnInit {
       await this.$api.put('/server/ports', { start: value || undefined, end: end || undefined })
       setTimeout(() => {
         this.hbStartPortIsSaving.set(false)
-        this.showRestartToast()
+        this.$settings.showRestartToast()
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.hbStartPortIsSaving.set(false)
       this.hbStartPortIsInvalid.set(true)
     }
@@ -1592,11 +1701,11 @@ export class SettingsComponent implements OnInit {
       await this.$api.put('/server/ports', { start: start || undefined, end: value || undefined })
       setTimeout(() => {
         this.hbEndPortIsSaving.set(false)
-        this.showRestartToast()
+        this.$settings.showRestartToast()
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.hbEndPortIsSaving.set(false)
       this.hbEndPortIsInvalid.set(true)
     }
@@ -1615,11 +1724,11 @@ export class SettingsComponent implements OnInit {
       this.uiPortIsInvalid.set(false)
       setTimeout(() => {
         this.uiPortIsSaving.set(false)
-        this.showRestartToast()
+        this.$settings.showRestartToast()
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiPortIsSaving.set(false)
     }
   }
@@ -1632,36 +1741,30 @@ export class SettingsComponent implements OnInit {
       this.$notification.formAuthEnabled.set(value)
       setTimeout(() => {
         this.uiAuthIsSaving.set(false)
-        this.showRestartToast()
+        this.$settings.showRestartToast()
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiAuthIsSaving.set(false)
     }
   }
 
   private async uiSessionTimeoutSaveFromFields(): Promise<void> {
-    const days = this.uiSessionTimeoutDaysFormControl.value || 0
-    const hours = this.uiSessionTimeoutHoursFormControl.value || 0
-    const minutes = this.uiSessionTimeoutMinutesFormControl.value || 0
+    const days = this.normalizeSessionTimeoutField(this.uiSessionTimeoutDaysFormControl, this.uiSessionTimeoutDaysIsInvalid, 0, 365)
+    const hours = this.normalizeSessionTimeoutField(this.uiSessionTimeoutHoursFormControl, this.uiSessionTimeoutHoursIsInvalid, 0, 23)
+    const minutes = this.normalizeSessionTimeoutField(this.uiSessionTimeoutMinutesFormControl, this.uiSessionTimeoutMinutesIsInvalid, 0, 59)
 
-    // Validate individual fields
-    if (
-      typeof days !== 'number' || days < 0 || days > 365 || !Number.isInteger(days)
-      || typeof hours !== 'number' || hours < 0 || hours > 23 || !Number.isInteger(hours)
-      || typeof minutes !== 'number' || minutes < 0 || minutes > 59 || !Number.isInteger(minutes)
-    ) {
-      this.uiSessionTimeoutIsInvalid.set(true)
+    if (days === null || hours === null || minutes === null) {
       return
     }
 
     // Convert to seconds
     const totalSeconds = (days * 86400) + (hours * 3600) + (minutes * 60)
 
-    // Validate total: minimum 10 minutes (600 seconds), maximum 1000 days (86400000 seconds)
-    if (totalSeconds < 600 || totalSeconds > 86400000) {
-      this.uiSessionTimeoutIsInvalid.set(true)
+    // Validate total: minimum 10 minutes (600 seconds)
+    if (totalSeconds < 600) {
+      this.uiSessionTimeoutMinutesIsInvalid.set(true)
       return
     }
 
@@ -1669,16 +1772,36 @@ export class SettingsComponent implements OnInit {
       this.uiSessionTimeoutIsSaving.set(true)
       this.$settings.setItem('sessionTimeout', totalSeconds)
       await this.saveUiSettingChange('sessionTimeout', totalSeconds)
-      this.uiSessionTimeoutIsInvalid.set(false)
+      this.uiSessionTimeoutDaysIsInvalid.set(false)
+      this.uiSessionTimeoutHoursIsInvalid.set(false)
+      this.uiSessionTimeoutMinutesIsInvalid.set(false)
       setTimeout(() => {
         this.uiSessionTimeoutIsSaving.set(false)
-        this.showRestartToast()
+        this.$settings.showRestartToast()
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiSessionTimeoutIsSaving.set(false)
     }
+  }
+
+  private normalizeSessionTimeoutField(
+    control: FormControl<number | null>,
+    invalidSignal: WritableSignal<boolean>,
+    min: number,
+    max: number,
+  ): number | null {
+    const value = control.value ?? 0
+
+    if (typeof value !== 'number' || Number.isNaN(value) || value < min || value > max || !Number.isInteger(value)) {
+      invalidSignal.set(true)
+      return null
+    }
+
+    invalidSignal.set(false)
+    control.patchValue(value, { emitEvent: false })
+    return value
   }
 
   private async uiSessionTimeoutInactivityBasedSave(value: boolean): Promise<void> {
@@ -1688,11 +1811,11 @@ export class SettingsComponent implements OnInit {
       await this.saveUiSettingChange('sessionTimeoutInactivityBased', value)
       setTimeout(() => {
         this.uiSessionTimeoutInactivityBasedIsSaving.set(false)
-        this.showRestartToast()
+        this.$settings.showRestartToast()
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiSessionTimeoutInactivityBasedIsSaving.set(false)
     }
   }
@@ -1704,11 +1827,11 @@ export class SettingsComponent implements OnInit {
       await this.saveUiSettingChange('ssl.key', value)
       setTimeout(() => {
         this.uiSslKeyIsSaving.set(false)
-        this.showRestartToast()
+        this.$settings.showRestartToast()
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiSslKeyIsSaving.set(false)
     }
   }
@@ -1720,11 +1843,11 @@ export class SettingsComponent implements OnInit {
       await this.saveUiSettingChange('ssl.cert', value)
       setTimeout(() => {
         this.uiSslCertIsSaving.set(false)
-        this.showRestartToast()
+        this.$settings.showRestartToast()
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiSslCertIsSaving.set(false)
     }
   }
@@ -1736,11 +1859,11 @@ export class SettingsComponent implements OnInit {
       await this.saveUiSettingChange('ssl.pfx', value)
       setTimeout(() => {
         this.uiSslPfxIsSaving.set(false)
-        this.showRestartToast()
+        this.$settings.showRestartToast()
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiSslPfxIsSaving.set(false)
     }
   }
@@ -1752,11 +1875,11 @@ export class SettingsComponent implements OnInit {
       await this.saveUiSettingChange('ssl.passphrase', value)
       setTimeout(() => {
         this.uiSslPassphraseIsSaving.set(false)
-        this.showRestartToast()
+        this.$settings.showRestartToast()
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiSslPassphraseIsSaving.set(false)
     }
   }
@@ -1770,11 +1893,11 @@ export class SettingsComponent implements OnInit {
       await this.saveUiSettingChange('ssl.selfSignedHostnames', hostnames)
       setTimeout(() => {
         this.uiSslSelfSignedHostnamesIsSaving.set(false)
-        this.showRestartToast()
+        this.$settings.showRestartToast()
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiSslSelfSignedHostnamesIsSaving.set(false)
     }
   }
@@ -1812,7 +1935,7 @@ export class SettingsComponent implements OnInit {
         if (!this.uiSslSelfSignedHostnamesFormControl.value) {
           this.uiSslSelfSignedHostnamesFormControl.patchValue('localhost, 127.0.0.1', { emitEvent: true })
         }
-        this.showRestartToast()
+        this.$settings.showRestartToast()
         break
       default:
         this.uiSslKeyFormControl.patchValue('', { emitEvent: false })
@@ -1827,7 +1950,7 @@ export class SettingsComponent implements OnInit {
         this.$settings.setEnvItem('ssl.selfSigned', false)
         this.$settings.setEnvItem('ssl.selfSignedHostnames', [])
         await this.saveUiSettingChange('ssl', '')
-        this.showRestartToast()
+        this.$settings.showRestartToast()
     }
   }
 
@@ -1838,11 +1961,11 @@ export class SettingsComponent implements OnInit {
       await this.saveUiSettingChange('host', value)
       setTimeout(() => {
         this.uiHostIsSaving.set(false)
-        this.showRestartToast()
+        this.$settings.showRestartToast()
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiHostIsSaving.set(false)
     }
   }
@@ -1854,11 +1977,11 @@ export class SettingsComponent implements OnInit {
       await this.saveUiSettingChange('proxyHost', value)
       setTimeout(() => {
         this.uiProxyHostIsSaving.set(false)
-        this.showRestartToast()
+        this.$settings.showRestartToast()
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiProxyHostIsSaving.set(false)
     }
   }
@@ -1870,11 +1993,11 @@ export class SettingsComponent implements OnInit {
       await this.saveUiSettingChange('homebridgePackagePath', value)
       setTimeout(() => {
         this.hbPackageIsSaving.set(false)
-        this.showRestartToast()
+        this.$settings.showRestartToast()
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.hbPackageIsSaving.set(false)
     }
   }
@@ -1888,15 +2011,15 @@ export class SettingsComponent implements OnInit {
         this.uiMetricsIsSaving.set(false)
         this.$api.put('/platform-tools/hb-service/set-full-service-restart-flag', {})
           .catch(error => console.error(error))
-          .finally(() => this.showRestartToast())
+          .finally(() => this.$settings.showRestartToast())
           .catch((error) => {
             console.error(error)
-            this.showRestartToast()
+            this.$settings.showRestartToast()
           })
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiMetricsIsSaving.set(false)
     }
   }
@@ -1910,15 +2033,15 @@ export class SettingsComponent implements OnInit {
         this.enableMdnsAdvertiseIsSaving.set(false)
         this.$api.put('/platform-tools/hb-service/set-full-service-restart-flag', {})
           .catch(error => console.error(error))
-          .finally(() => this.showRestartToast())
+          .finally(() => this.$settings.showRestartToast())
           .catch((error) => {
             console.error(error)
-            this.showRestartToast()
+            this.$settings.showRestartToast()
           })
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
     }
   }
 
@@ -1929,11 +2052,11 @@ export class SettingsComponent implements OnInit {
       await this.saveUiSettingChange('accessoryControl.debug', value)
       setTimeout(() => {
         this.uiAccDebugIsSaving.set(false)
-        this.showRestartToast()
+        this.$settings.showRestartToast()
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiAccDebugIsSaving.set(false)
     }
   }
@@ -1947,15 +2070,15 @@ export class SettingsComponent implements OnInit {
         this.uiTempFileIsSaving.set(false)
         this.$api.put('/platform-tools/hb-service/set-full-service-restart-flag', {})
           .catch(error => console.error(error))
-          .finally(() => this.showRestartToast())
+          .finally(() => this.$settings.showRestartToast())
           .catch((error) => {
             console.error(error)
-            this.showRestartToast()
+            this.$settings.showRestartToast()
           })
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.uiTempFileIsSaving.set(false)
     }
   }
@@ -1969,15 +2092,15 @@ export class SettingsComponent implements OnInit {
         this.hbLinuxShutdownIsSaving.set(false)
         this.$api.put('/platform-tools/hb-service/set-full-service-restart-flag', {})
           .catch(error => console.error(error))
-          .finally(() => this.showRestartToast())
+          .finally(() => this.$settings.showRestartToast())
           .catch((error) => {
             console.error(error)
-            this.showRestartToast()
+            this.$settings.showRestartToast()
           })
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.hbLinuxShutdownIsSaving.set(false)
     }
   }
@@ -1991,15 +2114,15 @@ export class SettingsComponent implements OnInit {
         this.hbLinuxRestartIsSaving.set(false)
         this.$api.put('/platform-tools/hb-service/set-full-service-restart-flag', {})
           .catch(error => console.error(error))
-          .finally(() => this.showRestartToast())
+          .finally(() => this.$settings.showRestartToast())
           .catch((error) => {
             console.error(error)
-            this.showRestartToast()
+            this.$settings.showRestartToast()
           })
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.hbLinuxRestartIsSaving.set(false)
     }
   }
@@ -2033,20 +2156,20 @@ export class SettingsComponent implements OnInit {
       // Convert empty string to null
       const cronValue = value?.trim() ? value : null
       this.$settings.setEnvItem('scheduledRestartCron', cronValue)
-      await this.$api.put('/config-editor/ui', { key: 'scheduledRestartCron', value: cronValue })
+      await this.saveUiSettingChange('scheduledRestartCron', cronValue)
       setTimeout(() => {
         this.scheduledRestartCronIsSaving.set(false)
         this.$api.put('/platform-tools/hb-service/set-full-service-restart-flag', {})
           .catch(error => console.error(error))
-          .finally(() => this.showRestartToast())
+          .finally(() => this.$settings.showRestartToast())
           .catch((error) => {
             console.error(error)
-            this.showRestartToast()
+            this.$settings.showRestartToast()
           })
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.scheduledRestartCronIsSaving.set(false)
     }
   }
@@ -2066,8 +2189,15 @@ export class SettingsComponent implements OnInit {
         this.$api.get<{ start?: number, end?: number }>('/config-editor/matter/ports'),
       ])
 
-      // null means Matter is disabled, {} or {port, name} means Matter is enabled
-      const isEnabled = matterConfig !== null
+      // null = Matter not configured. A block with `enabled: false` is the
+      // in-place disabled state (configured but off) — treat it as disabled.
+      const isEnabled = matterConfig !== null && matterConfig.enabled !== false
+
+      // Remember the configured port (even when disabled in place) so re-enabling
+      // reuses it and keeps the existing commissioning storage.
+      if (matterConfig?.port || matterConfig?.disableIpv4) {
+        this.matterConfigCache = { port: matterConfig.port, disableIpv4: matterConfig.disableIpv4 === true || undefined }
+      }
 
       if (isEnabled) {
         // Matter is enabled - populate fields with config values
@@ -2082,6 +2212,14 @@ export class SettingsComponent implements OnInit {
         .pipe(debounceTime(1500), takeUntilDestroyed(this.destroyRef))
         .subscribe(value => this.matterPortSave(value!))
 
+      // disableIpv4 toggle (Homebridge >= 2.2.0 only)
+      this.matterDisableIpv4FormControl.patchValue(matterConfig?.disableIpv4 === true, { emitEvent: false })
+      if (this.isMatterDisableIpv4Enabled) {
+        this.matterDisableIpv4FormControl.valueChanges
+          .pipe(takeUntilDestroyed(this.destroyRef))
+          .subscribe(value => this.matterDisableIpv4Save(value === true))
+      }
+
       // Matter port range
       this.matterStartPortFormControl.patchValue(matterPorts.start ?? null, { emitEvent: false })
       this.matterStartPortFormControl.valueChanges
@@ -2095,14 +2233,75 @@ export class SettingsComponent implements OnInit {
 
       // Set enabled state
       this.matterEnabledFormControl.patchValue(isEnabled, { emitEvent: false })
+      // externalsOnly is only meaningful when matter.enabled === false. Read
+      // and subscribe regardless so toggling produces a save.
+      this.matterExternalsOnlyFormControl.patchValue(matterConfig?.externalsOnly === true, { emitEvent: false })
 
-      // Subscribe to toggle changes
-      this.matterEnabledFormControl.valueChanges.subscribe(value => this.matterEnabledSave(value!))
+      // Subscribe to toggle changes. takeUntilDestroyed prevents the
+      // patchValue from a slow save fanning out a stale save back into
+      // the API after the user has navigated away.
+      this.matterEnabledFormControl.valueChanges
+        .pipe(takeUntilDestroyed(this.destroyRef))
+        .subscribe(value => this.matterEnabledSave(value!))
+      if (this.isProtocolExternalsOnlyEnabled) {
+        this.matterExternalsOnlyFormControl.valueChanges
+          .pipe(takeUntilDestroyed(this.destroyRef))
+          .subscribe(value => this.matterExternalsOnlySave(value === true))
+      }
     } catch (error: any) {
       console.error(error)
       // Don't show error toast - Matter might not be configured yet
       // Subscribe to toggle changes even if config doesn't exist yet
-      this.matterEnabledFormControl.valueChanges.subscribe(value => this.matterEnabledSave(value!))
+      this.matterEnabledFormControl.valueChanges
+        .pipe(takeUntilDestroyed(this.destroyRef))
+        .subscribe(value => this.matterEnabledSave(value!))
+    }
+  }
+
+  /**
+   * Save the Matter externalsOnly flag. Only meaningful when Matter is
+   * disabled in place. Uses the existing /matter/enabled endpoint with
+   * `enabled: false` plus the new `externalsOnly` field.
+   */
+  private async matterExternalsOnlySave(value: boolean): Promise<void> {
+    if (this.matterEnabledFormControl.value !== false) {
+      return
+    }
+    try {
+      this.matterExternalsOnlyIsSaving.set(true)
+      await this.$api.put('/config-editor/matter/enabled', { enabled: false, externalsOnly: value, restart: false })
+      await this.requestFullServiceRestart()
+    } catch (error: any) {
+      console.error(error)
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
+      this.matterExternalsOnlyFormControl.patchValue(!value, { emitEvent: false })
+    } finally {
+      this.matterExternalsOnlyIsSaving.set(false)
+    }
+  }
+
+  /**
+   * Save the Matter disableIpv4 flag. PUT /config-editor/matter replaces the
+   * whole bridge.matter block, so the current port is sent alongside to
+   * preserve it (and vice versa in matterPortSave).
+   */
+  private async matterDisableIpv4Save(value: boolean): Promise<void> {
+    try {
+      this.matterDisableIpv4IsSaving.set(true)
+      const port = this.matterPortFormControl.value
+      await this.$api.put('/config-editor/matter', {
+        port: port || undefined,
+        disableIpv4: value || undefined,
+      })
+      setTimeout(() => {
+        this.matterDisableIpv4IsSaving.set(false)
+        this.$settings.showRestartToast()
+      }, 1000)
+    } catch (error: any) {
+      console.error(error)
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
+      this.matterDisableIpv4FormControl.patchValue(!value, { emitEvent: false })
+      this.matterDisableIpv4IsSaving.set(false)
     }
   }
 
@@ -2115,14 +2314,15 @@ export class SettingsComponent implements OnInit {
         this.matterPortIsInvalid.set(false)
         await this.$api.put('/config-editor/matter', {
           port: undefined,
+          disableIpv4: this.matterDisableIpv4FormControl.value || undefined,
         })
         setTimeout(() => {
           this.matterPortIsSaving.set(false)
-          this.showRestartToast()
+          this.$settings.showRestartToast()
         }, 1000)
       } catch (error: any) {
         console.error(error)
-        this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+        this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
         this.matterPortIsSaving.set(false)
       }
       return
@@ -2146,14 +2346,15 @@ export class SettingsComponent implements OnInit {
       this.matterPortIsInvalid.set(false)
       await this.$api.put('/config-editor/matter', {
         port: value,
+        disableIpv4: this.matterDisableIpv4FormControl.value || undefined,
       })
       setTimeout(() => {
         this.matterPortIsSaving.set(false)
-        this.showRestartToast()
+        this.$settings.showRestartToast()
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.matterPortIsSaving.set(false)
       this.matterPortIsInvalid.set(true)
     }
@@ -2175,11 +2376,11 @@ export class SettingsComponent implements OnInit {
       await this.$api.put('/config-editor/matter/ports', { start: value || undefined, end: end || undefined })
       setTimeout(() => {
         this.matterStartPortIsSaving.set(false)
-        this.showRestartToast()
+        this.$settings.showRestartToast()
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.matterStartPortIsSaving.set(false)
       this.matterStartPortIsInvalid.set(true)
     }
@@ -2201,17 +2402,81 @@ export class SettingsComponent implements OnInit {
       await this.$api.put('/config-editor/matter/ports', { start: start || undefined, end: value || undefined })
       setTimeout(() => {
         this.matterEndPortIsSaving.set(false)
-        this.showRestartToast()
+        this.$settings.showRestartToast()
       }, 1000)
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.matterEndPortIsSaving.set(false)
       this.matterEndPortIsInvalid.set(true)
     }
   }
 
   private async matterEnabledSave(value: boolean): Promise<void> {
+    // Refuse to disable Matter unless HAP is enabled — at least one protocol is
+    // required unless the running Homebridge supports disabling all protocols.
+    if (!value && !this.hapEnabledFormControl.value && !this.allowDisableAllProtocols) {
+      this.$toastr.info(
+        this.$translate.instant('settings.matter.requires_hap'),
+        this.$translate.instant('toast.title_notice'),
+      )
+      this.matterEnabledFormControl.patchValue(true, { emitEvent: false })
+      return
+    }
+
+    if (this.allowMatterDisableInPlace) {
+      // Non-destructive: Matter commissioning is preserved (matter.enabled=false),
+      // so skip the confirm modal and the immediate restart. Write the change,
+      // flag a full service restart, and let the user restart via the toast.
+      try {
+        this.matterEnabledIsSaving.set(true)
+        if (value) {
+          // Enable: reuse the cached/allocated port. Writing the block clears any
+          // `enabled: false`, and the preserved storage keeps commissioning.
+          let port: number | undefined = this.matterConfigCache.port
+          if (!port) {
+            try {
+              const portResponse = await this.$api.get('/server/port/new/matter')
+              port = portResponse!.port
+            } catch (error: any) {
+              console.error('Failed to get Matter port, using fallback', error)
+              port = Math.floor(Math.random() * (5541 - 5530 + 1) + 5530)
+            }
+          }
+          const disableIpv4 = this.matterConfigCache.disableIpv4 || undefined
+          await this.$api.put('/config-editor/matter', { port, disableIpv4 })
+          if (port !== undefined) {
+            this.matterPortFormControl.patchValue(port, { emitEvent: false })
+          }
+          this.matterDisableIpv4FormControl.patchValue(disableIpv4 === true, { emitEvent: false })
+          this.matterConfigCache = { port, disableIpv4 }
+          // Re-enabling clears externalsOnly — validation rejects enabled + externalsOnly.
+          if (this.isProtocolExternalsOnlyEnabled) {
+            this.matterExternalsOnlyFormControl.patchValue(false, { emitEvent: false })
+          }
+        } else {
+          // Disable in place: keep the block, port and commissioning storage.
+          this.matterConfigCache = {
+            port: this.matterPortFormControl.value || undefined,
+            disableIpv4: this.matterDisableIpv4FormControl.value || undefined,
+          }
+          const body: { enabled: boolean, restart: boolean, externalsOnly?: boolean } = { enabled: false, restart: false }
+          if (this.isProtocolExternalsOnlyEnabled) {
+            body.externalsOnly = this.matterExternalsOnlyFormControl.value === true
+          }
+          await this.$api.put('/config-editor/matter/enabled', body)
+        }
+        await this.requestFullServiceRestart()
+      } catch (error: any) {
+        console.error(error)
+        this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
+        this.matterEnabledFormControl.patchValue(!value, { emitEvent: false })
+      } finally {
+        this.matterEnabledIsSaving.set(false)
+      }
+      return
+    }
+
     try {
       this.matterEnabledIsSaving.set(true)
       if (value) {
@@ -2233,21 +2498,24 @@ export class SettingsComponent implements OnInit {
           }
         }
 
+        const disableIpv4 = this.matterConfigCache.disableIpv4 || undefined
         await this.$api.put('/config-editor/matter', {
           port,
+          disableIpv4,
         })
 
         // Update the form value
         if (port !== undefined) {
           this.matterPortFormControl.patchValue(port, { emitEvent: false })
         }
+        this.matterDisableIpv4FormControl.patchValue(disableIpv4 === true, { emitEvent: false })
 
         // Update cache with current value
-        this.matterConfigCache = { port }
+        this.matterConfigCache = { port, disableIpv4 }
 
         setTimeout(() => {
           this.matterEnabledIsSaving.set(false)
-          this.showRestartToast()
+          this.$settings.showRestartToast()
         }, 1000)
       } else {
         // When disabling, show confirmation modal
@@ -2255,7 +2523,7 @@ export class SettingsComponent implements OnInit {
           provide: CONFIRM_MODAL_DATA,
           useValue: {
             title: this.$translate.instant('settings.matter.disable'),
-            message: this.$translate.instant('settings.matter.disable_desc'),
+            message: this.$translate.instant(this.allowMatterDisableInPlace ? 'settings.matter.disable_desc_in_place' : 'settings.matter.disable_desc'),
             message2: this.$translate.instant('common.phrases.are_you_sure'),
             confirmButtonLabel: this.$translate.instant('form.button_continue'),
             confirmButtonClass: 'btn-danger',
@@ -2287,7 +2555,14 @@ export class SettingsComponent implements OnInit {
           void this.$router.navigate(['/restart'], {
             queryParams: { alreadyRestarting: 'true' },
           })
-          await this.$api.delete('/config-editor/matter')
+          if (this.allowMatterDisableInPlace) {
+            // Non-destructive disable: keep the config block + commissioning
+            // storage, just mark Matter off so re-enabling needs no re-pairing.
+            await this.$api.put('/config-editor/matter/enabled', { enabled: false })
+          } else {
+            // Legacy teardown on older Homebridge: remove the block and its storage.
+            await this.$api.delete('/config-editor/matter')
+          }
         } catch (error: any) {
           if (error === 'Dismiss') {
             // User canceled - revert the toggle
@@ -2296,7 +2571,7 @@ export class SettingsComponent implements OnInit {
           } else {
             // Actual error - show error message and revert toggle
             console.error(error)
-            this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+            this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
             this.matterEnabledFormControl.patchValue(true, { emitEvent: false })
             this.matterEnabledIsSaving.set(false)
           }
@@ -2304,9 +2579,202 @@ export class SettingsComponent implements OnInit {
       }
     } catch (error: any) {
       console.error(error)
-      this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
       this.matterEnabledFormControl.patchValue(value, { emitEvent: false })
       this.matterEnabledIsSaving.set(false)
+    }
+  }
+
+  private async initHapSettings(): Promise<void> {
+    try {
+      const { enabled, externalsOnly, disableIdentifyingMaterial } = await this.$api.get<{ enabled: boolean, externalsOnly?: boolean, disableIdentifyingMaterial?: boolean }>('/config-editor/hap')
+      this.hapEnabledFormControl.patchValue(enabled, { emitEvent: false })
+      this.hapExternalsOnlyFormControl.patchValue(externalsOnly === true, { emitEvent: false })
+      this.hapDisableIdentifyingMaterialFormControl.patchValue(disableIdentifyingMaterial === true, { emitEvent: false })
+    } catch (error: any) {
+      console.error(error)
+      // Fall back to enabled (default) — subscribe regardless so user can change it
+      this.hapEnabledFormControl.patchValue(true, { emitEvent: false })
+      this.hapExternalsOnlyFormControl.patchValue(false, { emitEvent: false })
+      this.hapDisableIdentifyingMaterialFormControl.patchValue(false, { emitEvent: false })
+    }
+    this.hapEnabledFormControl.valueChanges
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe(value => this.hapEnabledSave(value!))
+    if (this.isProtocolExternalsOnlyEnabled) {
+      this.hapExternalsOnlyFormControl.valueChanges
+        .pipe(takeUntilDestroyed(this.destroyRef))
+        .subscribe(value => this.hapExternalsOnlySave(value === true))
+    }
+    if (this.isHapDisableIdentifyingMaterialEnabled) {
+      this.hapDisableIdentifyingMaterialFormControl.valueChanges
+        .pipe(takeUntilDestroyed(this.destroyRef))
+        .subscribe(value => this.hapDisableIdentifyingMaterialSave(value === true))
+    }
+  }
+
+  /**
+   * Save the HAP externalsOnly flag. Only meaningful when HAP is disabled.
+   * Re-uses the existing /hap endpoint with `enabled: false` plus the new
+   * `externalsOnly` field, which the backend writes alongside enabled: false.
+   */
+  private async hapExternalsOnlySave(value: boolean): Promise<void> {
+    if (this.hapEnabledFormControl.value !== false) {
+      // Defensive: should be hidden in the UI but guard against direct invocation.
+      return
+    }
+    try {
+      this.hapExternalsOnlyIsSaving.set(true)
+      await this.$api.put('/config-editor/hap', {
+        enabled: false,
+        externalsOnly: value,
+        disableIdentifyingMaterial: this.hapDisableIdentifyingMaterialFormControl.value === true,
+        restart: false,
+      })
+      await this.requestFullServiceRestart()
+    } catch (error: any) {
+      console.error(error)
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
+      this.hapExternalsOnlyFormControl.patchValue(!value, { emitEvent: false })
+    } finally {
+      this.hapExternalsOnlyIsSaving.set(false)
+    }
+  }
+
+  /**
+   * Save whether HAP-NodeJS should omit username-derived identifying material
+   * from bridge display names and mDNS service instance names.
+   */
+  private async hapDisableIdentifyingMaterialSave(value: boolean): Promise<void> {
+    try {
+      this.hapDisableIdentifyingMaterialIsSaving.set(true)
+      await this.$api.put('/config-editor/hap', {
+        enabled: this.hapEnabledFormControl.value !== false,
+        externalsOnly: this.hapExternalsOnlyFormControl.value === true,
+        disableIdentifyingMaterial: value,
+        restart: false,
+      })
+      await this.requestFullServiceRestart()
+    } catch (error: any) {
+      console.error(error)
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
+      this.hapDisableIdentifyingMaterialFormControl.patchValue(!value, { emitEvent: false })
+    } finally {
+      this.hapDisableIdentifyingMaterialIsSaving.set(false)
+    }
+  }
+
+  private async hapEnabledSave(value: boolean): Promise<void> {
+    // Refuse to disable HAP unless Matter is enabled — at least one protocol is
+    // required unless the running Homebridge supports disabling all protocols.
+    if (!value && !this.matterEnabledFormControl.value && !this.allowDisableAllProtocols) {
+      this.$toastr.info(
+        this.$translate.instant('settings.hap.requires_matter'),
+        this.$translate.instant('toast.title_notice'),
+      )
+      this.hapEnabledFormControl.patchValue(true, { emitEvent: false })
+      return
+    }
+
+    if (this.allowMatterDisableInPlace) {
+      // Non-destructive: HAP pairing is always preserved, so skip the confirm
+      // modal and the immediate restart. Write the change, flag a full service
+      // restart, and let the user restart via the toast when ready.
+      try {
+        this.hapEnabledIsSaving.set(true)
+        const body: { enabled: boolean, restart: boolean, externalsOnly?: boolean, disableIdentifyingMaterial?: boolean } = { enabled: value, restart: false }
+        // When disabling HAP, propagate the current externalsOnly setting (if the
+        // feature is supported). When re-enabling, clear it from the form too;
+        // the backend removes externalsOnly while retaining independent options.
+        if (this.isProtocolExternalsOnlyEnabled) {
+          if (!value) {
+            body.externalsOnly = this.hapExternalsOnlyFormControl.value === true
+          } else {
+            this.hapExternalsOnlyFormControl.patchValue(false, { emitEvent: false })
+          }
+        }
+        if (this.isHapDisableIdentifyingMaterialEnabled) {
+          body.disableIdentifyingMaterial = this.hapDisableIdentifyingMaterialFormControl.value === true
+        }
+        await this.$api.put('/config-editor/hap', body)
+        await this.requestFullServiceRestart()
+      } catch (error: any) {
+        console.error(error)
+        this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
+        this.hapEnabledFormControl.patchValue(!value, { emitEvent: false })
+      } finally {
+        this.hapEnabledIsSaving.set(false)
+      }
+      return
+    }
+
+    try {
+      this.hapEnabledIsSaving.set(true)
+      if (value) {
+        await this.$api.put('/config-editor/hap', {
+          enabled: true,
+          disableIdentifyingMaterial: this.isHapDisableIdentifyingMaterialEnabled
+            ? this.hapDisableIdentifyingMaterialFormControl.value === true
+            : undefined,
+        })
+        setTimeout(() => {
+          this.hapEnabledIsSaving.set(false)
+          this.$settings.showRestartToast()
+        }, 1000)
+      } else {
+        // Disabling HAP — confirm first
+        const injector = createEnvironmentInjector([{
+          provide: CONFIRM_MODAL_DATA,
+          useValue: {
+            title: this.$translate.instant('settings.hap.disable'),
+            message: this.$translate.instant('settings.hap.disable_desc'),
+            message2: this.$translate.instant('common.phrases.are_you_sure'),
+            confirmButtonLabel: this.$translate.instant('form.button_continue'),
+            confirmButtonClass: 'btn-danger',
+            faIconClass: 'fas fa-exclamation-triangle text-warning',
+          },
+        }], this.injector)
+
+        const ref = this.$modal.open(ConfirmComponent, {
+          size: 'lg',
+          backdrop: 'static',
+          injector,
+        })
+
+        try {
+          await ref.result
+
+          if (this.$settings.restartToastRef) {
+            this.$toastr.clear(this.$settings.restartToastRef.toastId)
+            this.$settings.restartToastRef = null
+          }
+
+          void this.$router.navigate(['/restart'], {
+            queryParams: { alreadyRestarting: 'true' },
+          })
+          await this.$api.put('/config-editor/hap', {
+            enabled: false,
+            disableIdentifyingMaterial: this.isHapDisableIdentifyingMaterialEnabled
+              ? this.hapDisableIdentifyingMaterialFormControl.value === true
+              : undefined,
+          })
+        } catch (error: any) {
+          if (error === 'Dismiss') {
+            this.hapEnabledFormControl.patchValue(true, { emitEvent: false })
+            this.hapEnabledIsSaving.set(false)
+          } else {
+            console.error(error)
+            this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
+            this.hapEnabledFormControl.patchValue(true, { emitEvent: false })
+            this.hapEnabledIsSaving.set(false)
+          }
+        }
+      }
+    } catch (error: any) {
+      console.error(error)
+      this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
+      this.hapEnabledFormControl.patchValue(!value, { emitEvent: false })
+      this.hapEnabledIsSaving.set(false)
     }
   }
 
@@ -2336,32 +2804,17 @@ export class SettingsComponent implements OnInit {
     }))
   }
 
-  private showRestartToast() {
-    if (!this.$settings.restartToastRef) {
-      this.$settings.restartToastRef = this.$toastr.info(
-        this.$translate.instant('settings.changes.saved'),
-        this.$translate.instant('menu.hbrestart.title'),
-        {
-          timeOut: 0,
-          tapToDismiss: true,
-          disableTimeOut: true,
-          positionClass: 'toast-bottom-right',
-          enableHtml: true,
-        },
-      )
-
-      if (this.$settings.restartToastRef) {
-        this.$settings.restartToastRef.onTap
-          ?.pipe(takeUntilDestroyed(this.destroyRef))
-          .subscribe(() => {
-            void this.$router.navigate(['/restart'])
-          })
-        this.$settings.restartToastRef.onHidden
-          ?.pipe(takeUntilDestroyed(this.destroyRef))
-          .subscribe(() => {
-            this.$settings.restartToastRef = null
-          })
-      }
+  // Flag the next restart as a full service restart — enabling/disabling HAP or
+  // Matter changes how the homebridge process starts, so it needs the whole
+  // service to restart — then surface the normal restart toast (deferred, the
+  // user restarts when ready). Mirrors how other restart-requiring settings save.
+  private async requestFullServiceRestart(): Promise<void> {
+    try {
+      await this.$api.put('/platform-tools/hb-service/set-full-service-restart-flag', {})
+    } catch (error) {
+      console.error(error)
+    } finally {
+      this.$settings.showRestartToast()
     }
   }
 }

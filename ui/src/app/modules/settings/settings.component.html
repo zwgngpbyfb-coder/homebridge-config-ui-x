@@ -6,16 +6,18 @@
     <button
       type="button"
       class="btn btn-elegant my-0 me-0"
+      aria-controls="settings-search-region"
       [attr.aria-label]="'form.search' | translate"
+      [attr.aria-expanded]="showSearchBar()"
       (click)="toggleSearch()"
     >
-      <i [class]="`fas fa-search${showSearchBar() ? ' primary-text' : ''}`"></i>
+      <i aria-hidden="true" [class]="`fas fa-search${showSearchBar() ? ' primary-text' : ''}`"></i>
     </button>
   </div>
 </div>
 
 @if (showSearchBar()) {
-  <div class="row">
+  <div id="settings-search-region" class="row">
     <div class="col-md-12">
       <form novalidate>
         <input
@@ -45,26 +47,26 @@
   <app-spinner />
 } @else {
   <div class="settings-content" [class.theme-transitioning]="isThemeTransitioning()">
-    <! -- GENERAL SETTINGS - ->
+    <!-- GENERAL SETTINGS -->
     @if (isSectionVisible('general')) {
       <div class="my-4">
-        <div
-          role="button"
-          tabindex="0"
-          class="mt-3 hover-pointer"
-          [attr.aria-expanded]="showFields().general ? 'true' : 'false'"
-          [attr.aria-controls]="'fieldsGeneral'"
-          (click)="toggleSection('general')"
-        >
-          <h5 class="primary-text">
+        <h5 class="primary-text mt-3">
+          <button
+            type="button"
+            class="disclosure-toggle"
+            [attr.aria-expanded]="showFields().general ? 'true' : 'false'"
+            [attr.aria-controls]="'fieldsGeneral'"
+            (click)="toggleSection('general')"
+          >
             <i
+              aria-hidden="true"
               class="fa"
               [class.fa-chevron-down]="showFields().general"
               [class.fa-chevron-right]="!showFields().general"
             ></i>
             {{ 'settings.general.title_general' | translate }}
-          </h5>
-        </div>
+          </button>
+        </h5>
         @if (showFields().general) {
           <ul class="list-group list-group-box mt-2 mx-0" id="fieldsGeneral">
             <li
@@ -84,6 +86,7 @@
                   />
                   @if (hbNameIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -96,14 +99,14 @@
               [attr.inert]="isItemHidden('setting-backup') || null"
             >
               <div class="setting-row-inner d-flex justify-content-between align-items-center">
-                <span class="pe-2">{{ 'backup.title_backup' | translate }}</span>
+                <span class="pe-2" aria-hidden="true">{{ 'backup.title_backup' | translate }}</span>
                 <button
                   type="button"
                   class="btn btn-primary waves-effect m-0 ms-3 py-1 min-w-50"
                   [attr.aria-label]="'backup.title_backup' | translate"
                   (click)="openBackupModal()"
                 >
-                  <i class="fas fa-arrow-right"></i>
+                  <i aria-hidden="true" class="fas fa-arrow-right"></i>
                 </button>
               </div>
             </li>
@@ -113,14 +116,14 @@
               [attr.inert]="isItemHidden('setting-restore') || null"
             >
               <div class="setting-row-inner d-flex justify-content-between align-items-center">
-                <span class="pe-2">{{ 'config.restore.title' | translate }}</span>
+                <span class="pe-2" aria-hidden="true">{{ 'config.restore.title' | translate }}</span>
                 <button
                   type="button"
                   class="btn btn-primary waves-effect m-0 ms-3 py-1 min-w-50"
                   [attr.aria-label]="'config.restore.title' | translate"
                   (click)="openConfigBackup()"
                 >
-                  <i class="fas fa-arrow-right"></i>
+                  <i aria-hidden="true" class="fas fa-arrow-right"></i>
                 </button>
               </div>
             </li>
@@ -130,13 +133,13 @@
               [attr.inert]="isItemHidden('setting-users') || null"
             >
               <div class="setting-row-inner d-flex justify-content-between align-items-center">
-                <span class="pe-2">{{ 'menu.tooltip_user_accounts' | translate }}</span>
+                <span class="pe-2" aria-hidden="true">{{ 'menu.tooltip_user_accounts' | translate }}</span>
                 <a
                   class="btn btn-primary waves-effect m-0 ms-3 py-1 min-w-50"
                   routerLink="/users"
                   [attr.aria-label]="'menu.tooltip_user_accounts' | translate"
                 >
-                  <i class="fas fa-arrow-right"></i>
+                  <i aria-hidden="true" class="fas fa-arrow-right"></i>
                 </a>
               </div>
             </li>
@@ -145,26 +148,26 @@
       </div>
     }
 
-    <! -- DISPLAY SETTINGS - ->
+    <!-- DISPLAY SETTINGS -->
     @if (isSectionVisible('display')) {
       <div class="my-4">
-        <div
-          role="button"
-          tabindex="0"
-          class="mt-3 hover-pointer"
-          [attr.aria-expanded]="showFields().display ? 'true' : 'false'"
-          [attr.aria-controls]="'fieldsDisplay'"
-          (click)="toggleSection('display')"
-        >
-          <h5 class="primary-text">
+        <h5 class="primary-text mt-3">
+          <button
+            type="button"
+            class="disclosure-toggle"
+            [attr.aria-expanded]="showFields().display ? 'true' : 'false'"
+            [attr.aria-controls]="'fieldsDisplay'"
+            (click)="toggleSection('display')"
+          >
             <i
+              aria-hidden="true"
               class="fa"
               [class.fa-chevron-down]="showFields().display"
               [class.fa-chevron-right]="!showFields().display"
             ></i>
             {{ 'settings.general.title_display' | translate }}
-          </h5>
-        </div>
+          </button>
+        </h5>
         @if (showFields().display) {
           <ul class="list-group list-group-box mt-2 mx-0" id="fieldsDisplay">
             <li
@@ -209,6 +212,7 @@
                   </select>
                   @if (uiLangIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -240,6 +244,7 @@
                   </select>
                   @if (uiThemeIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -261,6 +266,7 @@
                   </select>
                   @if (uiLightIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -281,6 +287,7 @@
                   </select>
                   @if (uiMenuIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -301,6 +308,7 @@
                   </select>
                   @if (uiTempIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -327,8 +335,7 @@
               <div class="setting-row-inner d-block d-md-flex justify-content-between align-items-center">
                 <span>
                   {{ 'settings.terminal.theme' | translate }}
-                  <span class="badge badge-primary ms-1">{{ 'common.labels.beta' | translate }}</span
-                  ><br />
+                  <br />
                   <small class="grey-text pe-2">{{ 'settings.terminal.theme_desc' | translate }}</small>
                 </span>
                 <div class="my-3 my-md-0 ps-0 ps-md-5 w-auto d-flex align-items-center">
@@ -336,6 +343,7 @@
                     uiTerminalFontSizeIsSaving() || uiTerminalFontWeightIsSaving() || uiTerminalLightingModeIsSaving()
                   ) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -391,7 +399,7 @@
                   [attr.aria-label]="'settings.display.wallpaper' | translate"
                   (click)="openWallpaperModal()"
                 >
-                  <i class="fas fa-arrow-right"></i>
+                  <i aria-hidden="true" class="fas fa-arrow-right"></i>
                 </button>
               </div>
             </li>
@@ -400,26 +408,26 @@
       </div>
     }
 
-    <! -- STARTUP/ENV OPTIONS - ->
+    <!-- STARTUP/ENV OPTIONS -->
     @if (isSectionVisible('startup')) {
       <div class="my-4">
-        <div
-          role="button"
-          tabindex="0"
-          class="mt-3 hover-pointer"
-          [attr.aria-expanded]="showFields().startup ? 'true' : 'false'"
-          [attr.aria-controls]="'fieldsStartup'"
-          (click)="toggleSection('startup')"
-        >
-          <h5 class="primary-text">
+        <h5 class="primary-text mt-3">
+          <button
+            type="button"
+            class="disclosure-toggle"
+            [attr.aria-expanded]="showFields().startup ? 'true' : 'false'"
+            [attr.aria-controls]="'fieldsStartup'"
+            (click)="toggleSection('startup')"
+          >
             <i
+              aria-hidden="true"
               class="fa"
               [class.fa-chevron-down]="showFields().startup"
               [class.fa-chevron-right]="!showFields().startup"
             ></i>
             {{ 'settings.title_startup_options' | translate }}
-          </h5>
-        </div>
+          </button>
+        </h5>
         @if (showFields().startup) {
           <ul class="list-group list-group-box mb-4 mx-0" id="fieldsStartup">
             <li
@@ -445,6 +453,7 @@
                   </div>
                   @if (hbDebugIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -474,6 +483,7 @@
                   </div>
                   @if (hbKeepIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -503,6 +513,7 @@
                   </div>
                   @if (hbInsecureIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -525,7 +536,7 @@
                   [attr.aria-label]="'settings.security.ui_control' | translate"
                   (click)="accessoryUiControl()"
                 >
-                  <i class="fas fa-arrow-right"></i>
+                  <i aria-hidden="true" class="fas fa-arrow-right"></i>
                 </button>
               </div>
             </li>
@@ -558,6 +569,7 @@
                     />
                     @if (scheduledRestartCronIsSaving()) {
                       <i
+                        aria-hidden="true"
                         class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                       ></i>
                     }
@@ -588,6 +600,7 @@
                   </div>
                   @if (uiMetricsIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -614,6 +627,7 @@
                   />
                   @if (hbPackageIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -641,6 +655,7 @@
                     />
                     @if (hbLinuxShutdownIsSaving()) {
                       <i
+                        aria-hidden="true"
                         class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                       ></i>
                     }
@@ -667,6 +682,7 @@
                     />
                     @if (hbLinuxRestartIsSaving()) {
                       <i
+                        aria-hidden="true"
                         class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                       ></i>
                     }
@@ -694,6 +710,7 @@
                       />
                       @if (uiTempFileIsSaving()) {
                         <i
+                          aria-hidden="true"
                           class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                         ></i>
                       }
@@ -724,6 +741,7 @@
                   />
                   @if (hbEnvDebugIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -749,6 +767,7 @@
                   />
                   @if (hbEnvNodeIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -771,7 +790,7 @@
                     routerLink="/platform-tools/docker/startup-script"
                     [attr.aria-label]="'menu.docker.startup_script' | translate"
                   >
-                    <i class="fas fa-arrow-right"></i>
+                    <i aria-hidden="true" class="fas fa-arrow-right"></i>
                   </a>
                 </div>
               </li>
@@ -781,26 +800,26 @@
       </div>
     }
 
-    <! -- NETWORK SETTINGS - ->
+    <!-- NETWORK SETTINGS -->
     @if (isSectionVisible('network')) {
       <div class="my-4">
-        <div
-          role="button"
-          tabindex="0"
-          class="mt-3 hover-pointer"
-          [attr.aria-expanded]="showFields().network ? 'true' : 'false'"
-          [attr.aria-controls]="'fieldsNetwork'"
-          (click)="toggleSection('network')"
-        >
-          <h5 class="primary-text">
+        <h5 class="primary-text mt-3">
+          <button
+            type="button"
+            class="disclosure-toggle"
+            [attr.aria-expanded]="showFields().network ? 'true' : 'false'"
+            [attr.aria-controls]="'fieldsNetwork'"
+            (click)="toggleSection('network')"
+          >
             <i
+              aria-hidden="true"
               class="fa"
               [class.fa-chevron-down]="showFields().network"
               [class.fa-chevron-right]="!showFields().network"
             ></i>
             {{ 'settings.network.title_network' | translate }}
-          </h5>
-        </div>
+          </button>
+        </h5>
         @if (showFields().network) {
           <ul class="list-group list-group-box mt-2 mx-0" id="fieldsNetwork">
             <li
@@ -819,7 +838,7 @@
                       [class.badge-info]="!adapter.missing"
                     >
                       @if (adapter.missing) {
-                        <i class="fas fa-exclamation-triangle"></i>
+                        <i aria-hidden="true" class="fas fa-exclamation-triangle"></i>
                       }
                       {{ adapter.iface }}:
                       <span class="fw-normal">{{
@@ -837,7 +856,7 @@
                   [attr.aria-label]="'settings.network.title_network_interfaces' | translate"
                   (click)="selectNetworkInterfaces()"
                 >
-                  <i class="fas fa-arrow-right"></i>
+                  <i aria-hidden="true" class="fas fa-arrow-right"></i>
                 </button>
               </div>
             </li>
@@ -860,7 +879,7 @@
                     @if (showAvahiMdnsOption()) {
                       <option value="avahi">Avahi ({{ 'settings.mdns_advertiser_rec' | translate }})</option>
                     }
-                    <! -- ciao is recommended if avahi is not available - ->
+                    <!-- ciao is recommended if avahi is not available -->
                     <option value="ciao">
                       Ciao {{ showAvahiMdnsOption() ? '' : `(${('settings.mdns_advertiser_rec' | translate)})` }}
                     </option>
@@ -873,6 +892,7 @@
                   </select>
                   @if (hbMDnsIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -902,6 +922,7 @@
                   </div>
                   @if (enableMdnsAdvertiseIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -930,6 +951,7 @@
                   />
                   @if (hbPortIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -949,6 +971,7 @@
                 <div class="my-3 my-md-0 ps-0 ps-md-5 w-auto d-flex align-items-center">
                   @if (hbStartPortIsSaving() || hbEndPortIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -988,7 +1011,7 @@
                   <small class="grey-text pe-2" [innerHtml]="'settings.network.host_desc' | translate"></small>
                   @if (isPwa) {
                     <br /><small class="grey-text pe-2">
-                      <i class="fas fa-exclamation-triangle red-text"></i>
+                      <i aria-hidden="true" class="fas fa-exclamation-triangle red-text"></i>
                       {{ 'settings.warning_pwa' | translate }}
                     </small>
                   }
@@ -1004,6 +1027,7 @@
                   />
                   @if (uiHostIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -1021,7 +1045,7 @@
                   <small class="grey-text pe-2">{{ 'settings.network.proxy_desc' | translate }}</small>
                   @if (isPwa) {
                     <br /><small class="grey-text pe-2">
-                      <i class="fas fa-exclamation-triangle red-text"></i>
+                      <i aria-hidden="true" class="fas fa-exclamation-triangle red-text"></i>
                       {{ 'settings.warning_pwa' | translate }}
                     </small>
                   }
@@ -1037,6 +1061,7 @@
                   />
                   @if (uiProxyHostIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -1054,7 +1079,7 @@
                   <small class="grey-text pe-2">{{ 'settings.network.port_ui_desc' | translate }}</small>
                   @if (isPwa) {
                     <br /><small class="grey-text pe-2">
-                      <i class="fas fa-exclamation-triangle red-text"></i>
+                      <i aria-hidden="true" class="fas fa-exclamation-triangle red-text"></i>
                       {{ 'settings.warning_pwa' | translate }}
                     </small>
                   }
@@ -1072,6 +1097,7 @@
                   />
                   @if (uiPortIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -1088,7 +1114,7 @@
                   {{ 'settings.ports.title' | translate }}
                 </span>
                 <button type="button" class="btn btn-primary waves-effect" (click)="openPortOverview()">
-                  <i class="fas fa-arrow-right"></i>
+                  <i aria-hidden="true" class="fas fa-arrow-right"></i>
                 </button>
               </div>
             </li>
@@ -1097,26 +1123,173 @@
       </div>
     }
 
-    <! -- MATTER SETTINGS - ->
+    <!-- HAP SETTINGS -->
+    @if (isMatterSupported && isSectionVisible('hap')) {
+      <div class="my-4">
+        <h5 class="primary-text mt-3">
+          <button
+            type="button"
+            class="disclosure-toggle"
+            [attr.aria-expanded]="showFields().hap ? 'true' : 'false'"
+            [attr.aria-controls]="'fieldsHap'"
+            (click)="toggleSection('hap')"
+          >
+            <i
+              aria-hidden="true"
+              class="fa"
+              [class.fa-chevron-down]="showFields().hap"
+              [class.fa-chevron-right]="!showFields().hap"
+            ></i>
+            {{ 'settings.hap.title' | translate }}
+          </button>
+        </h5>
+        @if (showFields().hap) {
+          <p class="small grey-text mb-2 mx-0">{{ 'settings.hap.desc' | translate }}</p>
+          <ul class="list-group list-group-box mt-2 mx-0" id="fieldsHap">
+            <li
+              class="setting-row list-group-item"
+              [class.setting-hidden]="isItemHidden('setting-hap-enabled')"
+              [attr.inert]="isItemHidden('setting-hap-enabled') || null"
+            >
+              <div class="setting-row-inner d-flex justify-content-between align-items-center">
+                <span>
+                  {{ 'common.labels.enabled' | translate }}<br />
+                  <small class="grey-text pe-2">{{
+                    (allowMatterDisableInPlace ? 'settings.hap.enabled_desc_in_place' : 'settings.hap.enabled_desc')
+                      | translate
+                  }}</small>
+                </span>
+                <div
+                  class="d-flex align-items-center"
+                  [title]="
+                    !allowDisableAllProtocols && !matterEnabledFormControl.value && hapEnabledFormControl.value
+                      ? ('settings.hap.requires_matter' | translate)
+                      : ''
+                  "
+                >
+                  <div class="order-1 order-md-2">
+                    <input
+                      type="checkbox"
+                      class="rendux-input"
+                      id="hapEnabled"
+                      [formControl]="hapEnabledFormControl"
+                      [attr.aria-label]="'common.labels.enabled' | translate"
+                    />
+                    <label for="hapEnabled" class="rendux-label ms-3 min-w-50"></label>
+                  </div>
+                  @if (hapEnabledIsSaving()) {
+                    <i
+                      aria-hidden="true"
+                      class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
+                    ></i>
+                  }
+                </div>
+              </div>
+            </li>
+            <!--
+              HAP disableIdentifyingMaterial toggle — only shown when the
+              running Homebridge supports the option (>= 2.2.2-beta.0).
+              The option is independent of HAP enablement so it remains
+              configurable while a bridge is temporarily disabled.
+            -->
+            @if (isHapDisableIdentifyingMaterialEnabled) {
+              <li
+                class="setting-row list-group-item"
+                [class.setting-hidden]="isItemHidden('setting-hap-disable-identifying-material')"
+                [attr.inert]="isItemHidden('setting-hap-disable-identifying-material') || null"
+              >
+                <div class="setting-row-inner d-flex justify-content-between align-items-center">
+                  <span>
+                    {{ 'settings.hap.disable_identifying_material' | translate }}
+                    <span class="badge badge-primary ms-1">{{ 'common.labels.beta' | translate }}</span
+                    ><br />
+                    <small class="grey-text pe-2">{{
+                      'settings.hap.disable_identifying_material_desc' | translate
+                    }}</small>
+                  </span>
+                  <div class="d-flex align-items-center">
+                    <div class="order-1 order-md-2">
+                      <input
+                        type="checkbox"
+                        class="rendux-input"
+                        id="hapDisableIdentifyingMaterial"
+                        [formControl]="hapDisableIdentifyingMaterialFormControl"
+                        [attr.aria-label]="'settings.hap.disable_identifying_material' | translate"
+                      />
+                      <label for="hapDisableIdentifyingMaterial" class="rendux-label ms-3 min-w-50"></label>
+                    </div>
+                    @if (hapDisableIdentifyingMaterialIsSaving()) {
+                      <i
+                        aria-hidden="true"
+                        class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
+                      ></i>
+                    }
+                  </div>
+                </div>
+              </li>
+            }
+            <!--
+              HAP externalsOnly toggle — only shown when:
+              - The running Homebridge supports the nested config (>= 2.0.3-beta.26).
+              - HAP is currently disabled (validation rule: externalsOnly requires enabled: false).
+              Toggling externalsOnly back to true is hidden when HAP is re-enabled; the form
+              control is reset programmatically so the saved value cannot leak back in.
+            -->
+            @if (isProtocolExternalsOnlyEnabled && hapEnabledFormControl.value === false) {
+              <li class="setting-row list-group-item">
+                <div class="setting-row-inner d-flex justify-content-between align-items-center">
+                  <span>
+                    {{ 'settings.hap.externals_only' | translate }}
+                    <span class="badge badge-primary ms-1">{{ 'common.labels.beta' | translate }}</span
+                    ><br />
+                    <small class="grey-text pe-2">{{ 'settings.hap.externals_only_desc' | translate }}</small>
+                  </span>
+                  <div class="d-flex align-items-center">
+                    <div class="order-1 order-md-2">
+                      <input
+                        type="checkbox"
+                        class="rendux-input"
+                        id="hapExternalsOnly"
+                        [formControl]="hapExternalsOnlyFormControl"
+                        [attr.aria-label]="'settings.hap.externals_only' | translate"
+                      />
+                      <label for="hapExternalsOnly" class="rendux-label ms-3 min-w-50"></label>
+                    </div>
+                    @if (hapExternalsOnlyIsSaving()) {
+                      <i
+                        aria-hidden="true"
+                        class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
+                      ></i>
+                    }
+                  </div>
+                </div>
+              </li>
+            }
+          </ul>
+        }
+      </div>
+    }
+
+    <!-- MATTER SETTINGS -->
     @if (isMatterSupported && isSectionVisible('matter')) {
       <div class="my-4">
-        <div
-          role="button"
-          tabindex="0"
-          class="mt-3 hover-pointer"
-          [attr.aria-expanded]="showFields().matter ? 'true' : 'false'"
-          [attr.aria-controls]="'fieldsMatter'"
-          (click)="toggleSection('matter')"
-        >
-          <h5 class="primary-text">
+        <h5 class="primary-text mt-3">
+          <button
+            type="button"
+            class="disclosure-toggle"
+            [attr.aria-expanded]="showFields().matter ? 'true' : 'false'"
+            [attr.aria-controls]="'fieldsMatter'"
+            (click)="toggleSection('matter')"
+          >
             <i
+              aria-hidden="true"
               class="fa"
               [class.fa-chevron-down]="showFields().matter"
               [class.fa-chevron-right]="!showFields().matter"
             ></i>
             {{ 'settings.matter.title' | translate }}
-          </h5>
-        </div>
+          </button>
+        </h5>
         @if (showFields().matter) {
           <p class="small grey-text mb-2 mx-0">{{ 'settings.matter.desc' | translate }}</p>
           <ul class="list-group list-group-box mt-2 mx-0" id="fieldsMatter">
@@ -1130,9 +1303,21 @@
                   {{ 'common.labels.enabled' | translate }}
                   <span class="badge badge-primary ms-1">{{ 'common.labels.beta' | translate }}</span
                   ><br />
-                  <small class="grey-text pe-2">{{ 'settings.matter.enabled_desc' | translate }}</small>
+                  <small class="grey-text pe-2">{{
+                    (allowMatterDisableInPlace
+                      ? 'settings.matter.enabled_desc_in_place'
+                      : 'settings.matter.enabled_desc'
+                    ) | translate
+                  }}</small>
                 </span>
-                <div class="d-flex align-items-center">
+                <div
+                  class="d-flex align-items-center"
+                  [title]="
+                    !allowDisableAllProtocols && !hapEnabledFormControl.value && matterEnabledFormControl.value
+                      ? ('settings.matter.requires_hap' | translate)
+                      : ''
+                  "
+                >
                   <div class="order-1 order-md-2">
                     <input
                       type="checkbox"
@@ -1145,12 +1330,48 @@
                   </div>
                   @if (matterEnabledIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
                 </div>
               </div>
             </li>
+            <!--
+              Matter externalsOnly toggle — only shown when:
+              - The running Homebridge supports the nested config (>= 2.0.3-beta.26).
+              - Matter is currently disabled in place (validation requires matter.enabled: false).
+            -->
+            @if (isProtocolExternalsOnlyEnabled && matterEnabledFormControl.value === false) {
+              <li class="setting-row list-group-item">
+                <div class="setting-row-inner d-flex justify-content-between align-items-center">
+                  <span>
+                    {{ 'settings.matter.externals_only' | translate }}
+                    <span class="badge badge-primary ms-1">{{ 'common.labels.beta' | translate }}</span
+                    ><br />
+                    <small class="grey-text pe-2">{{ 'settings.matter.externals_only_desc' | translate }}</small>
+                  </span>
+                  <div class="d-flex align-items-center">
+                    <div class="order-1 order-md-2">
+                      <input
+                        type="checkbox"
+                        class="rendux-input"
+                        id="matterExternalsOnly"
+                        [formControl]="matterExternalsOnlyFormControl"
+                        [attr.aria-label]="'settings.matter.externals_only' | translate"
+                      />
+                      <label for="matterExternalsOnly" class="rendux-label ms-3 min-w-50"></label>
+                    </div>
+                    @if (matterExternalsOnlyIsSaving()) {
+                      <i
+                        aria-hidden="true"
+                        class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
+                      ></i>
+                    }
+                  </div>
+                </div>
+              </li>
+            }
             @if (matterEnabledFormControl.value) {
               <li
                 class="setting-row list-group-item"
@@ -1175,6 +1396,7 @@
                     />
                     @if (matterPortIsSaving()) {
                       <i
+                        aria-hidden="true"
                         class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                       ></i>
                     }
@@ -1195,6 +1417,7 @@
                 <div class="my-3 my-md-0 ps-0 ps-md-5 w-auto d-flex align-items-center">
                   @if (matterStartPortIsSaving() || matterEndPortIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -1223,31 +1446,70 @@
                 </div>
               </div>
             </li>
+            <!--
+              Matter disableIpv4 toggle — only shown when the running Homebridge
+              supports the option (>= 2.2.0) and Matter is enabled. When on, the
+              Matter mDNS responder runs IPv6-only.
+            -->
+            @if (isMatterDisableIpv4Enabled && matterEnabledFormControl.value) {
+              <li
+                class="setting-row list-group-item"
+                [class.setting-hidden]="isItemHidden('setting-matter-disable-ipv4')"
+                [attr.inert]="isItemHidden('setting-matter-disable-ipv4') || null"
+              >
+                <div class="setting-row-inner d-flex justify-content-between align-items-center">
+                  <span>
+                    {{ 'settings.matter.disable_ipv4' | translate }}
+                    <span class="badge badge-primary ms-1">{{ 'common.labels.beta' | translate }}</span
+                    ><br />
+                    <small class="grey-text pe-2">{{ 'settings.matter.disable_ipv4_desc' | translate }}</small>
+                  </span>
+                  <div class="d-flex align-items-center">
+                    <div class="order-1 order-md-2">
+                      <input
+                        type="checkbox"
+                        class="rendux-input"
+                        id="matterDisableIpv4"
+                        [formControl]="matterDisableIpv4FormControl"
+                        [attr.aria-label]="'settings.matter.disable_ipv4' | translate"
+                      />
+                      <label for="matterDisableIpv4" class="rendux-label ms-3 min-w-50"></label>
+                    </div>
+                    @if (matterDisableIpv4IsSaving()) {
+                      <i
+                        aria-hidden="true"
+                        class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
+                      ></i>
+                    }
+                  </div>
+                </div>
+              </li>
+            }
           </ul>
         }
       </div>
     }
 
-    <! -- LOGGING & TERMINAL SETTINGS - ->
+    <!-- LOGGING & TERMINAL SETTINGS -->
     @if (isSectionVisible('terminal')) {
       <div class="my-4">
-        <div
-          role="button"
-          tabindex="0"
-          class="mt-3 hover-pointer"
-          [attr.aria-expanded]="showFields().terminal ? 'true' : 'false'"
-          [attr.aria-controls]="'fieldsTerminal'"
-          (click)="toggleSection('terminal')"
-        >
-          <h5 class="primary-text">
+        <h5 class="primary-text mt-3">
+          <button
+            type="button"
+            class="disclosure-toggle"
+            [attr.aria-expanded]="showFields().terminal ? 'true' : 'false'"
+            [attr.aria-controls]="'fieldsTerminal'"
+            (click)="toggleSection('terminal')"
+          >
             <i
+              aria-hidden="true"
               class="fa"
               [class.fa-chevron-down]="showFields().terminal"
               [class.fa-chevron-right]="!showFields().terminal"
             ></i>
             {{ 'settings.network.title_terminal' | translate }}
-          </h5>
-        </div>
+          </button>
+        </h5>
         @if (showFields().terminal) {
           <ul class="list-group list-group-box mt-2 mx-0" id="fieldsTerminal">
             <li
@@ -1272,6 +1534,7 @@
                   />
                   @if (hbLogSizeIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -1301,6 +1564,7 @@
                     />
                     @if (hbLogTruncateIsSaving()) {
                       <i
+                        aria-hidden="true"
                         class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                       ></i>
                     }
@@ -1332,6 +1596,7 @@
                     </div>
                     @if (uiTerminalPersistenceIsSaving()) {
                       <i
+                        aria-hidden="true"
                         class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                       ></i>
                     }
@@ -1362,6 +1627,7 @@
                       </div>
                       @if (uiTerminalHideWarningIsSaving()) {
                         <i
+                          aria-hidden="true"
                           class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                         ></i>
                       }
@@ -1392,6 +1658,7 @@
                       />
                       @if (uiTerminalBufferSizeIsSaving()) {
                         <i
+                          aria-hidden="true"
                           class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                         ></i>
                       }
@@ -1405,26 +1672,26 @@
       </div>
     }
 
-    <! -- SECURITY SETTINGS - ->
+    <!-- SECURITY SETTINGS -->
     @if (isSectionVisible('security')) {
       <div class="my-4">
-        <div
-          role="button"
-          tabindex="0"
-          class="mt-3 hover-pointer"
-          [attr.aria-expanded]="showFields().security ? 'true' : 'false'"
-          [attr.aria-controls]="'fieldsSecurity'"
-          (click)="toggleSection('security')"
-        >
-          <h5 class="primary-text">
+        <h5 class="primary-text mt-3">
+          <button
+            type="button"
+            class="disclosure-toggle"
+            [attr.aria-expanded]="showFields().security ? 'true' : 'false'"
+            [attr.aria-controls]="'fieldsSecurity'"
+            (click)="toggleSection('security')"
+          >
             <i
+              aria-hidden="true"
               class="fa"
               [class.fa-chevron-down]="showFields().security"
               [class.fa-chevron-right]="!showFields().security"
             ></i>
             {{ 'settings.network.title_security' | translate }}
-          </h5>
-        </div>
+          </button>
+        </h5>
         @if (showFields().security) {
           <ul class="list-group list-group-box mt-2 mx-0" id="fieldsSecurity">
             <li
@@ -1450,6 +1717,7 @@
                   </div>
                   @if (uiAuthIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -1481,7 +1749,10 @@
                       <label class="rendux-label ms-3 min-w-50" for="session-inactivity-based"></label>
                     </div>
                     @if (uiSessionTimeoutInactivityBasedIsSaving()) {
-                      <i class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 save-indicator"></i>
+                      <i
+                        aria-hidden="true"
+                        class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 save-indicator"
+                      ></i>
                     }
                   </div>
                 </div>
@@ -1508,7 +1779,7 @@
                           id="session-timeout-days"
                           [formControl]="uiSessionTimeoutDaysFormControl"
                           [attr.aria-label]="'settings.startup.session_days' | translate"
-                          [class.is-invalid]="uiSessionTimeoutIsInvalid()"
+                          [class.is-invalid]="uiSessionTimeoutDaysIsInvalid()"
                         />
                         <label for="session-timeout-days" class="ms-1 me-2 mb-0 text-nowrap grey-text small">{{
                           'settings.startup.session_days' | translate
@@ -1524,7 +1795,7 @@
                           id="session-timeout-hours"
                           [formControl]="uiSessionTimeoutHoursFormControl"
                           [attr.aria-label]="'settings.startup.session_hours' | translate"
-                          [class.is-invalid]="uiSessionTimeoutIsInvalid()"
+                          [class.is-invalid]="uiSessionTimeoutHoursIsInvalid()"
                         />
                         <label for="session-timeout-hours" class="ms-1 me-2 mb-0 text-nowrap grey-text small">{{
                           'settings.startup.session_hours' | translate
@@ -1540,7 +1811,7 @@
                           id="session-timeout-minutes"
                           [formControl]="uiSessionTimeoutMinutesFormControl"
                           [attr.aria-label]="'settings.startup.session_minutes' | translate"
-                          [class.is-invalid]="uiSessionTimeoutIsInvalid()"
+                          [class.is-invalid]="uiSessionTimeoutMinutesIsInvalid()"
                         />
                         <label for="session-timeout-minutes" class="ms-1 me-2 mb-0 text-nowrap grey-text small">{{
                           'settings.startup.session_minutes' | translate
@@ -1549,6 +1820,7 @@
                     </div>
                     @if (uiSessionTimeoutIsSaving()) {
                       <i
+                        aria-hidden="true"
                         class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-md-1 save-indicator"
                       ></i>
                     }
@@ -1577,7 +1849,7 @@
                     <small class="grey-text pe-2">{{ 'settings.security.https_desc' | translate }}</small>
                     @if (isPwa) {
                       <br /><small class="grey-text pe-2">
-                        <i class="fas fa-exclamation-triangle red-text"></i>
+                        <i aria-hidden="true" class="fas fa-exclamation-triangle red-text"></i>
                         {{ 'settings.warning_pwa' | translate }}
                       </small>
                     }
@@ -1604,26 +1876,26 @@
       </div>
     }
 
-    <! -- CACHE SETTINGS - ->
+    <!-- CACHE SETTINGS -->
     @if (isSectionVisible('cache')) {
       <div class="my-4">
-        <div
-          role="button"
-          tabindex="0"
-          class="mt-3 hover-pointer"
-          [attr.aria-expanded]="showFields().cache ? 'true' : 'false'"
-          [attr.aria-controls]="'fieldsCache'"
-          (click)="toggleSection('cache')"
-        >
-          <h5 class="primary-text">
+        <h5 class="primary-text mt-3">
+          <button
+            type="button"
+            class="disclosure-toggle"
+            [attr.aria-expanded]="showFields().cache ? 'true' : 'false'"
+            [attr.aria-controls]="'fieldsCache'"
+            (click)="toggleSection('cache')"
+          >
             <i
+              aria-hidden="true"
               class="fa"
               [class.fa-chevron-down]="showFields().cache"
               [class.fa-chevron-right]="!showFields().cache"
             ></i>
             {{ 'menu.label_accessories' | translate }}
-          </h5>
-        </div>
+          </button>
+        </h5>
         @if (showFields().cache) {
           <p class="small grey-text mb-2 mx-0">{{ 'settings.cache.desc' | translate }}</p>
           <ul class="list-group list-group-box mb-4 mx-0" id="fieldsCache">
@@ -1650,6 +1922,7 @@
                   </div>
                   @if (uiAccDebugIsSaving()) {
                     <i
+                      aria-hidden="true"
                       class="fas fa-floppy-disk primary-text fa-xl me-0 me-md-2 ms-2 ms-md-0 order-2 order-md-1 save-indicator"
                     ></i>
                   }
@@ -1672,7 +1945,7 @@
                   [attr.aria-label]="'reset.accessory_ind.title' | translate"
                   (click)="removeSingleCachedAccessories()"
                 >
-                  <i class="fas fa-arrow-right"></i>
+                  <i aria-hidden="true" class="fas fa-arrow-right"></i>
                 </button>
               </div>
             </li>
@@ -1692,7 +1965,7 @@
                   [attr.aria-label]="'reset.accessory_all.title' | translate"
                   (click)="removeBridgeAccessories()"
                 >
-                  <i class="fas fa-arrow-right"></i>
+                  <i aria-hidden="true" class="fas fa-arrow-right"></i>
                 </button>
               </div>
             </li>
@@ -1712,7 +1985,7 @@
                   [attr.aria-label]="'reset.accessory_all.title' | translate"
                   (click)="removeAllCachedAccessories()"
                 >
-                  <i class="fas fa-arrow-right"></i>
+                  <i aria-hidden="true" class="fas fa-arrow-right"></i>
                 </button>
               </div>
             </li>
@@ -1721,26 +1994,26 @@
       </div>
     }
 
-    <! -- RESET SETTINGS - ->
+    <!-- RESET SETTINGS -->
     @if (isSectionVisible('reset')) {
       <div class="my-4">
-        <div
-          role="button"
-          tabindex="0"
-          class="mt-3 hover-pointer"
-          [attr.aria-expanded]="showFields().reset ? 'true' : 'false'"
-          [attr.aria-controls]="'fieldsReset'"
-          (click)="toggleSection('reset')"
-        >
-          <h5 class="primary-text">
+        <h5 class="primary-text mt-3">
+          <button
+            type="button"
+            class="disclosure-toggle"
+            [attr.aria-expanded]="showFields().reset ? 'true' : 'false'"
+            [attr.aria-controls]="'fieldsReset'"
+            (click)="toggleSection('reset')"
+          >
             <i
+              aria-hidden="true"
               class="fa"
               [class.fa-chevron-down]="showFields().reset"
               [class.fa-chevron-right]="!showFields().reset"
             ></i>
             {{ 'reset.bridges.title' | translate }}
-          </h5>
-        </div>
+          </button>
+        </h5>
         @if (showFields().reset) {
           <p class="small grey-text mb-2 mx-0">{{ 'reset.bridges.desc' | translate }}</p>
           <ul class="list-group list-group-box mt-2 mx-0" id="fieldsReset">
@@ -1760,7 +2033,7 @@
                   [attr.aria-label]="'reset.bridge_ind.title' | translate"
                   (click)="unpairAccessory()"
                 >
-                  <i class="fas fa-arrow-right"></i>
+                  <i aria-hidden="true" class="fas fa-arrow-right"></i>
                 </button>
               </div>
             </li>
@@ -1780,7 +2053,7 @@
                   [attr.aria-label]="'reset.bridge_all.title' | translate"
                   (click)="resetHomebridgeState()"
                 >
-                  <i class="fas fa-arrow-right"></i>
+                  <i aria-hidden="true" class="fas fa-arrow-right"></i>
                 </button>
               </div>
             </li>

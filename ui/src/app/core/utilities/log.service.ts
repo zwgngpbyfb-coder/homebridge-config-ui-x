@@ -1,17 +1,76 @@
-import { ElementRef, inject, Injectable } from '@angular/core'
+import { HttpResponse } from '@angular/common/http'
+import { createEnvironmentInjector, ElementRef, EnvironmentInjector, inject, Injectable } from '@angular/core'
+import { NgbModal } from '@ng-bootstrap/ng-bootstrap/modal'
+import { TranslateService } from '@ngx-translate/core'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import { ITerminalOptions, Terminal } from '@xterm/xterm'
+import { saveAs } from 'file-saver'
+import { ToastrService } from 'ngx-toastr'
 import { Subject } from 'rxjs'
 import { debounceTime, takeUntil } from 'rxjs/operators'
 
+import { ApiService } from '@/app/core/communication/api.service'
 import { IoNamespace, WsService } from '@/app/core/communication/ws.service'
+import { ConfirmComponent } from '@/app/core/components/confirm/confirm.component'
+import { CONFIRM_MODAL_DATA } from '@/app/core/modal-data-tokens'
 import { RE_ANSI_SIMPLE, RE_BRACKET_TAG } from '@/app/core/regex.constants'
+
+/**
+ * xterm.js always renders a hidden <textarea class="xterm-helper-textarea"> to
+ * capture keyboard input. Even with `disableStdin: true` it stays in the DOM
+ * and screen readers find it as a focusable "Terminal input" form field — but
+ * on read-only views (logs, install progress, restore output) there's nothing
+ * to type into it.
+ *
+ * xterm internally rebuilds parts of its DOM as it renders, so a one-shot
+ * patch after `term.open()` isn't enough — a MutationObserver watches the host
+ * element and re-applies the patch whenever xterm regenerates the subtree.
+ *
+ * Returns a disposer the caller must invoke when the terminal goes away, to
+ * release the observer.
+ */
+export function hideXtermInputFromScreenReader(host: HTMLElement): () => void {
+  const apply = () => {
+    const ta = host.querySelector('.xterm-helper-textarea') as HTMLTextAreaElement | null
+    if (!ta) {
+      return
+    }
+    // Hide from the AX tree and the tab order, but DO NOT set `disabled` and
+    // DO NOT blur it. xterm copies a selection by focusing this textarea so the
+    // browser's `copy` event reaches xterm's handler — a disabled (or blurred)
+    // textarea can't take focus, which silently breaks Ctrl+C/Cmd+C copy on
+    // every read-only view that uses this helper (logs page + widget, scope
+    // switch, restore).
+    // `aria-hidden` + `tabindex="-1"` already keep it off the screen reader and
+    // out of the tab order, while leaving click/programmatic focus intact.
+    ta.setAttribute('aria-hidden', 'true')
+    ta.setAttribute('tabindex', '-1')
+    ta.setAttribute('readonly', 'true')
+  }
+
+  apply()
+  // xterm creates the helper textarea lazily on first render; cover the
+  // common timing windows.
+  setTimeout(apply, 0)
+  setTimeout(apply, 50)
+  setTimeout(apply, 250)
+
+  const observer = new MutationObserver(apply)
+  observer.observe(host, { childList: true, subtree: true })
+
+  return () => observer.disconnect()
+}
 
 @Injectable({
   providedIn: 'root',
 })
 export class LogService {
+  private injector = inject(EnvironmentInjector)
+  private $api = inject(ApiService)
+  private $modal = inject(NgbModal)
+  private $toastr = inject(ToastrService)
+  private $translate = inject(TranslateService)
   private $ws = inject(WsService)
   private io!: IoNamespace
   private fitAddon!: FitAddon
@@ -23,6 +82,7 @@ export class LogService {
   private logBuffer: string[] = []
   private readonly maxBufferSize = 1000 // Maximum number of log chunks to keep in buffer
   private destroy$ = new Subject<void>()
+  private xtermA11yDisposer: (() => void) | null = null
 
   public term!: Terminal
 
@@ -57,12 +117,23 @@ export class LogService {
     // Open the terminal in the target element
     this.term.open(targetElement.nativeElement)
 
+    // xterm.js always renders a hidden <textarea.xterm-helper-textarea> to
+    // capture keyboard input. On read-only views (`disableStdin: true`) that
+    // textarea swallows nothing — but screen readers still find it as a
+    // focusable "Terminal input" form field. Hide it from the AX tree.
+    this.xtermA11yDisposer?.()
+    this.xtermA11yDisposer = hideXtermInputFromScreenReader(targetElement.nativeElement)
+
     // Fit to the element
     setTimeout(() => {
       this.fitAddon.fit()
     })
 
-    // Start the terminal session when the socket is connected
+    // Start the terminal session when the socket is connected.
+    // `IoNamespace.connected` is a ReplaySubject(1), so this subscription
+    // reliably fires for both fresh and cache-hit paths — do NOT also emit
+    // `tail-log` synchronously here, or the server will attach two log streams
+    // to this socket and every line is delivered twice (see #2806).
     this.io.connected!
       .pipe(takeUntil(this.destroy$))
       .subscribe(() => {
@@ -70,11 +141,6 @@ export class LogService {
         this.logBuffer = []
         this.io.socket.emit('tail-log', { cols: this.term.cols, rows: this.term.rows })
       })
-
-    // If already connected, emit the tail-log event immediately
-    if (this.io.socket.connected) {
-      this.io.socket.emit('tail-log', { cols: this.term.cols, rows: this.term.rows })
-    }
 
     // Handle disconnect events
     this.io.socket.on('disconnect', () => {
@@ -212,6 +278,97 @@ export class LogService {
     })
   }
 
+  public async downloadLogFile(): Promise<void> {
+    const injector = createEnvironmentInjector([{
+      provide: CONFIRM_MODAL_DATA,
+      useValue: {
+        title: this.$translate.instant('logs.title_download_log_file'),
+        message: this.$translate.instant('logs.download_warning'),
+        confirmButtonLabel: this.$translate.instant('form.button_download'),
+        faIconClass: 'fas fa-user-secret primary-text',
+      },
+    }], this.injector)
+
+    const ref = this.$modal.open(ConfirmComponent, {
+      size: 'lg',
+      backdrop: 'static',
+      injector,
+    })
+
+    try {
+      await ref.result
+      try {
+        const res = await this.$api.get('/platform-tools/hb-service/log/download', { observe: 'response', responseType: 'blob' }) as HttpResponse<Blob>
+
+        // If a search filter is active, filter the downloaded log content client-side
+        if (this.searchFilter) {
+          const logText = await res.body!.text()
+          const filter = this.searchFilter
+          const filteredLines = logText.split('\n').filter((line: string) => {
+            const cleanLine = line.replace(RE_ANSI_SIMPLE, '').toLowerCase()
+            return cleanLine.includes(filter)
+          })
+          const filteredBlob = new Blob([filteredLines.join('\n')], { type: 'text/plain' })
+          saveAs(filteredBlob, 'homebridge.log.txt')
+        } else {
+          saveAs(res.body!, 'homebridge.log.txt')
+        }
+      } catch (err) {
+        let message: string | undefined
+        try {
+          if (err && typeof err === 'object' && 'error' in err) {
+            const errorText = await (err as { error: Blob }).error.text()
+            message = JSON.parse(errorText).message
+          }
+        } catch (error) {
+          console.error(error)
+        }
+        this.$toastr.error(message || this.$translate.instant('logs.download.error'), this.$translate.instant('toast.title_error'))
+      }
+    } catch {
+      // Modal dismissed, do nothing
+    }
+  }
+
+  public async truncateLogFile(): Promise<void> {
+    const injector = createEnvironmentInjector([{
+      provide: CONFIRM_MODAL_DATA,
+      useValue: {
+        title: this.$translate.instant('logs.title_truncate_log_file'),
+        message: this.$translate.instant('logs.truncate_log_warning'),
+        confirmButtonLabel: this.$translate.instant('form.button_delete'),
+        confirmButtonClass: 'btn-danger',
+        faIconClass: 'fas fa-circle-exclamation primary-text',
+      },
+    }], this.injector)
+
+    const ref = this.$modal.open(ConfirmComponent, {
+      size: 'lg',
+      backdrop: 'static',
+      injector,
+    })
+
+    try {
+      await ref.result
+      try {
+        await this.$api.put('/platform-tools/hb-service/log/truncate', {})
+        this.$toastr.success(
+          this.$translate.instant('logs.log_file_truncated'),
+          this.$translate.instant('toast.title_success'),
+        )
+        this.term?.clear()
+      } catch (error) {
+        console.error(error)
+        const message = (error && typeof error === 'object' && 'error' in error && error.error && typeof error.error === 'object' && 'message' in error.error)
+          ? String(error.error.message)
+          : this.$translate.instant('logs.truncate.error')
+        this.$toastr.error(message, this.$translate.instant('toast.title_error'))
+      }
+    } catch {
+      // Modal dismissed, do nothing
+    }
+  }
+
   public destroyTerminal() {
     // Complete all subscriptions
     this.destroy$.next()
@@ -230,6 +387,9 @@ export class LogService {
     if (this.term) {
       this.term.dispose()
     }
+
+    this.xtermA11yDisposer?.()
+    this.xtermA11yDisposer = null
 
     if (this.resize) {
       this.resize.complete()

@@ -21,11 +21,14 @@ import {
   writeFile,
   writeJson,
 } from 'fs-extra'
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { AuthModule } from '../../src/core/auth/auth.module.js'
 import { ConfigService } from '../../src/core/config/config.service.js'
 import { SchedulerService } from '../../src/core/scheduler/scheduler.service.js'
+import { BackupModule } from '../../src/modules/backup/backup.module.js'
+import { BackupService } from '../../src/modules/backup/backup.service.js'
+import { ChildBridgesService } from '../../src/modules/child-bridges/child-bridges.service.js'
 import { ConfigEditorModule } from '../../src/modules/config-editor/config-editor.module.js'
 import { ConfigEditorService } from '../../src/modules/config-editor/config-editor.service.js'
 
@@ -41,6 +44,9 @@ describe('ConfigEditorController (e2e)', () => {
 
   let schedulerService: SchedulerService
   let configEditorService: ConfigEditorService
+  let backupService: BackupService
+  let homebridgeConfigService: ConfigService
+  let originalHomebridgeVersion: string
 
   beforeAll(async () => {
     process.env.UIX_BASE_PATH = resolve(__dirname, '../../')
@@ -66,7 +72,7 @@ describe('ConfigEditorController (e2e)', () => {
     await copy(resolve(__dirname, '../mocks', 'plugins'), pluginsPath)
 
     const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [ConfigEditorModule, AuthModule],
+      imports: [ConfigEditorModule, AuthModule, BackupModule],
     }).compile()
 
     app = moduleFixture.createNestApplication<NestFastifyApplication>(new FastifyAdapter())
@@ -81,12 +87,17 @@ describe('ConfigEditorController (e2e)', () => {
 
     schedulerService = app.get(SchedulerService)
     configEditorService = app.get(ConfigEditorService)
+    backupService = app.get(BackupService)
+    homebridgeConfigService = app.get(ConfigService)
+    originalHomebridgeVersion = homebridgeConfigService.homebridgeVersion
 
     // Wait for initial paths to be setup
     await new Promise(res => setTimeout(res, 1000))
   })
 
   beforeEach(async () => {
+    homebridgeConfigService.homebridgeVersion = originalHomebridgeVersion
+
     // Get auth token before each test
     authorization = `bearer ${(await app.inject({
       method: 'POST',
@@ -180,6 +191,30 @@ describe('ConfigEditorController (e2e)', () => {
 
     // check the updates were saved to disk
     expect(currentConfig).toEqual(await readJson(configFilePath))
+  })
+
+  it('POST /config-editor?include=restart-info (still succeeds when child-bridge IPC throws)', async () => {
+    const childBridgesService = app.get(ChildBridgesService)
+    const spy = vi.spyOn(childBridgesService, 'getChildBridges').mockRejectedValue(new Error('IPC offline'))
+
+    const currentConfig: HomebridgeConfig = await readJson(configFilePath)
+    currentConfig.bridge.name = 'Renamed via wrapper'
+
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        path: '/config-editor?include=restart-info',
+        headers: { authorization },
+        payload: currentConfig,
+      })
+
+      expect(res.statusCode).toBe(201)
+      expect(res.json().affectedBridges).toEqual([])
+      // Save still committed even though the IPC fetch failed.
+      expect((await readJson(configFilePath)).bridge.name).toBe('Renamed via wrapper')
+    } finally {
+      spy.mockRestore()
+    }
   })
 
   it('POST /config-editor (missing required attributes)', async () => {
@@ -835,6 +870,185 @@ describe('ConfigEditorController (e2e)', () => {
     expect(config.disabledPlugins).toContainEqual('homebridge-example-plugin')
   })
 
+  describe('?include=restart-info', () => {
+    const mockBridges = [
+      { plugin: 'homebridge-mock-plugin', username: '0E:AA:BB:CC:DD:EE', identifier: 'Living Room' },
+      { plugin: 'homebridge-other-plugin', username: '0E:11:22:33:44:55', identifier: 'Kitchen' },
+    ]
+
+    beforeEach(() => {
+      const childBridgesService = app.get(ChildBridgesService)
+      vi.spyOn(childBridgesService, 'getChildBridges').mockResolvedValue(mockBridges as any)
+    })
+
+    it('POST /config-editor wraps the response with all child bridges', async () => {
+      const currentConfig: HomebridgeConfig = await readJson(configFilePath)
+      currentConfig.bridge.name = 'Restart Name'
+
+      const res = await app.inject({
+        method: 'POST',
+        path: '/config-editor?include=restart-info',
+        headers: {
+          authorization,
+        },
+        payload: currentConfig,
+      })
+
+      expect(res.statusCode).toBe(201)
+      const body = res.json()
+      expect(body).toHaveProperty('config')
+      expect(body).not.toHaveProperty('restartRequired')
+      expect(body.config.bridge.name).toBe('Restart Name')
+      expect(body.affectedBridges).toHaveLength(2)
+    })
+
+    it('POST /config-editor without include keeps the bare response shape (backward compat)', async () => {
+      const currentConfig: HomebridgeConfig = await readJson(configFilePath)
+
+      const res = await app.inject({
+        method: 'POST',
+        path: '/config-editor',
+        headers: {
+          authorization,
+        },
+        payload: currentConfig,
+      })
+
+      expect(res.statusCode).toBe(201)
+      const body = res.json()
+      expect(body).not.toHaveProperty('config')
+      expect(body).not.toHaveProperty('restartRequired')
+      expect(body).not.toHaveProperty('affectedBridges')
+      // The plain response is the saved config itself
+      expect(body).toHaveProperty('bridge')
+    })
+
+    it('POST /config-editor/plugin/:pluginName scopes affectedBridges to that plugin', async () => {
+      const res = await app.inject({
+        method: 'POST',
+        path: '/config-editor/plugin/homebridge-mock-plugin?include=restart-info',
+        headers: {
+          authorization,
+        },
+        payload: [
+          { platform: 'ExampleHomebridgePlugin', name: 'Updated Block' },
+        ],
+      })
+
+      expect(res.statusCode).toBe(201)
+      const body = res.json()
+      expect(body.restartRequired).toBeUndefined()
+      expect(body.affectedBridges).toHaveLength(1)
+      expect(body.affectedBridges[0].plugin).toBe('homebridge-mock-plugin')
+      expect(Array.isArray(body.config)).toBe(true)
+    })
+
+    it('PUT /config-editor/plugin/:pluginName/enable wraps the disabledPlugins array', async () => {
+      const initialConfig: HomebridgeConfig = await readJson(configFilePath)
+      initialConfig.disabledPlugins = ['homebridge-mock-plugin']
+      await writeJson(configFilePath, initialConfig)
+
+      const res = await app.inject({
+        method: 'PUT',
+        path: '/config-editor/plugin/homebridge-mock-plugin/enable?include=restart-info',
+        headers: {
+          authorization,
+        },
+        payload: {},
+      })
+
+      expect(res.statusCode).toBe(200)
+      const body = res.json()
+      expect(body.restartRequired).toBeUndefined()
+      expect(body.affectedBridges).toHaveLength(1)
+      expect(body.affectedBridges[0].plugin).toBe('homebridge-mock-plugin')
+      expect(body.config).toEqual([])
+    })
+
+    it('PUT /config-editor/plugin/:pluginName/disable captures bridges before the mutation', async () => {
+      const res = await app.inject({
+        method: 'PUT',
+        path: '/config-editor/plugin/homebridge-mock-plugin/disable?include=restart-info',
+        headers: {
+          authorization,
+        },
+        payload: {},
+      })
+
+      expect(res.statusCode).toBe(200)
+      const body = res.json()
+      expect(body.restartRequired).toBeUndefined()
+      // The plugin's bridges must still be present in affectedBridges even though
+      // the plugin is now disabled — captured from the pre-mutation snapshot.
+      expect(body.affectedBridges).toHaveLength(1)
+      expect(body.affectedBridges[0].plugin).toBe('homebridge-mock-plugin')
+      expect(body.config).toContain('homebridge-mock-plugin')
+    })
+
+    it('POST /config-editor/plugin/:pluginName?include=restart-info still saves when IPC throws', async () => {
+      const childBridgesService = app.get(ChildBridgesService)
+      const spy = vi.spyOn(childBridgesService, 'getChildBridges').mockRejectedValue(new Error('IPC offline'))
+      try {
+        const res = await app.inject({
+          method: 'POST',
+          path: '/config-editor/plugin/homebridge-mock-plugin?include=restart-info',
+          headers: { authorization },
+          payload: [
+            { platform: 'ExampleHomebridgePlugin', name: 'IPC-Failure Block' },
+          ],
+        })
+        expect(res.statusCode).toBe(201)
+        // affectedBridges is empty because the IPC fetch failed, but the
+        // mutation still committed — without the wrapper guard the
+        // endpoint would 500 and the disk write would be invisible.
+        expect(res.json().affectedBridges).toEqual([])
+        expect(Array.isArray(res.json().config)).toBe(true)
+      } finally {
+        spy.mockRestore()
+      }
+    })
+
+    it('PUT /config-editor/plugin/:pluginName/enable?include=restart-info still saves when IPC throws', async () => {
+      const initialConfig: HomebridgeConfig = await readJson(configFilePath)
+      initialConfig.disabledPlugins = ['homebridge-mock-plugin']
+      await writeJson(configFilePath, initialConfig)
+
+      const childBridgesService = app.get(ChildBridgesService)
+      const spy = vi.spyOn(childBridgesService, 'getChildBridges').mockRejectedValue(new Error('IPC offline'))
+      try {
+        const res = await app.inject({
+          method: 'PUT',
+          path: '/config-editor/plugin/homebridge-mock-plugin/enable?include=restart-info',
+          headers: { authorization },
+          payload: {},
+        })
+        expect(res.statusCode).toBe(200)
+        expect(res.json().affectedBridges).toEqual([])
+        expect(res.json().config).toEqual([])
+      } finally {
+        spy.mockRestore()
+      }
+    })
+
+    it('PUT /config-editor/plugin/:pluginName/disable?include=restart-info still saves when IPC throws', async () => {
+      const childBridgesService = app.get(ChildBridgesService)
+      const spy = vi.spyOn(childBridgesService, 'getChildBridges').mockRejectedValue(new Error('IPC offline'))
+      try {
+        const res = await app.inject({
+          method: 'PUT',
+          path: '/config-editor/plugin/homebridge-mock-plugin/disable?include=restart-info',
+          headers: { authorization },
+          payload: {},
+        })
+        expect(res.statusCode).toBe(200)
+        expect(res.json().affectedBridges).toEqual([])
+        expect(res.json().config).toContain('homebridge-mock-plugin')
+      } finally {
+        spy.mockRestore()
+      }
+    })
+  })
+
   it('GET /config-editor/backups', async () => {
     const backupCount = (await readdir(backupFilePath)).length
 
@@ -848,6 +1062,26 @@ describe('ConfigEditorController (e2e)', () => {
 
     expect(res.statusCode).toBe(200)
     expect(res.json()).toHaveLength(backupCount)
+  })
+
+  it('GET /config-editor/backups (sorted newest first by numeric timestamp)', async () => {
+    await ensureDir(backupFilePath)
+    await emptyDir(backupFilePath)
+
+    const timestamps = ['999999999', '1700000000000', '1500000000000', '100000000000']
+    for (const ts of timestamps) {
+      await writeFile(resolve(backupFilePath, `config.json.${ts}`), 'xyz')
+    }
+
+    const res = await app.inject({
+      method: 'GET',
+      path: '/config-editor/backups',
+      headers: { authorization },
+    })
+
+    expect(res.statusCode).toBe(200)
+    const ids = res.json().map((b: any) => b.id)
+    expect(ids).toEqual(['1700000000000', '1500000000000', '100000000000', '999999999'])
   })
 
   it('GET /config-editor/backups/:backupId', async () => {
@@ -894,6 +1128,298 @@ describe('ConfigEditorController (e2e)', () => {
 
     expect(newBackupCount).toBe(0)
     expect(res.statusCode).toBe(200)
+  })
+
+  describe('PUT /config-editor/ui', () => {
+    it('persists a single UI config property', async () => {
+      const res = await app.inject({
+        method: 'PUT',
+        url: '/config-editor/ui',
+        headers: {
+          authorization,
+        },
+        payload: {
+          key: 'theme',
+          value: 'red',
+        },
+      })
+
+      expect(res.statusCode).toBe(200)
+
+      const config: HomebridgeConfig = await readJson(configFilePath)
+      const uiBlock = config.platforms.find((p: any) => p.platform === 'config')
+      expect((uiBlock as any).theme).toBe('red')
+    })
+
+    it('supports dot notation for nested keys', async () => {
+      const res = await app.inject({
+        method: 'PUT',
+        url: '/config-editor/ui',
+        headers: {
+          authorization,
+        },
+        payload: {
+          key: 'terminal.fontSize',
+          value: 14,
+        },
+      })
+
+      expect(res.statusCode).toBe(200)
+
+      const config: HomebridgeConfig = await readJson(configFilePath)
+      const uiBlock = config.platforms.find((p: any) => p.platform === 'config') as any
+      expect(uiBlock.terminal.fontSize).toBe(14)
+    })
+
+    it('rejects updates to the platform property', async () => {
+      const res = await app.inject({
+        method: 'PUT',
+        url: '/config-editor/ui',
+        headers: {
+          authorization,
+        },
+        payload: {
+          key: 'platform',
+          value: 'something-else',
+        },
+      })
+
+      expect(res.statusCode).toBe(400)
+      expect(res.body).toContain('Cannot update the platform property.')
+    })
+
+    it('rejects an unsafe restart command on save', async () => {
+      // ui.restart is admin-editable and used to run through /bin/sh —
+      // a value with shell metacharacters could exec arbitrary code as
+      // the Homebridge process user. The allowlist now refuses any
+      // string that doesn't parse as `[sudo ...] <trusted-binary> [args]`.
+      const res = await app.inject({
+        method: 'PUT',
+        url: '/config-editor/ui',
+        headers: { authorization },
+        payload: {
+          key: 'restart',
+          value: 'sudo systemctl restart homebridge; rm -rf /',
+        },
+      })
+
+      expect(res.statusCode).toBe(400)
+      expect(res.body).toContain('restart')
+
+      // Sanity: a known-safe command of the same shape is allowed.
+      const okRes = await app.inject({
+        method: 'PUT',
+        url: '/config-editor/ui',
+        headers: { authorization },
+        payload: {
+          key: 'restart',
+          value: 'sudo systemctl restart homebridge',
+        },
+      })
+      expect(okRes.statusCode).toBe(200)
+    })
+
+    it('toggling scheduledBackupDisable re-registers the backup schedule', async () => {
+      // The bug was: BackupService.scheduleInstanceBackups only ran once
+      // at construction, so a user toggling this flag at runtime had to
+      // restart the UI. The fix wires setPropertiesForUi to call
+      // refreshBackupSchedule on the BackupService when the flag changes.
+      const spy = vi.spyOn(backupService, 'scheduleInstanceBackups')
+      spy.mockClear()
+
+      try {
+        const res = await app.inject({
+          method: 'PUT',
+          url: '/config-editor/ui',
+          headers: { authorization },
+          payload: {
+            key: 'scheduledBackupDisable',
+            value: true,
+          },
+        })
+
+        expect(res.statusCode).toBe(200)
+        expect(spy).toHaveBeenCalled()
+      } finally {
+        spy.mockRestore()
+      }
+    })
+  })
+
+  describe('PATCH /config-editor/ui', () => {
+    it('applies multiple properties in a single write', async () => {
+      const res = await app.inject({
+        method: 'PATCH',
+        url: '/config-editor/ui',
+        headers: {
+          authorization,
+        },
+        payload: {
+          'theme': 'green',
+          'lang': 'fr',
+          'terminal.fontSize': 16,
+        },
+      })
+
+      expect(res.statusCode).toBe(200)
+
+      const config: HomebridgeConfig = await readJson(configFilePath)
+      const uiBlock = config.platforms.find((p: any) => p.platform === 'config') as any
+      expect(uiBlock.theme).toBe('green')
+      expect(uiBlock.lang).toBe('fr')
+      expect(uiBlock.terminal.fontSize).toBe(16)
+    })
+
+    it('rejects a batch that includes the platform key', async () => {
+      const res = await app.inject({
+        method: 'PATCH',
+        url: '/config-editor/ui',
+        headers: {
+          authorization,
+        },
+        payload: {
+          theme: 'blue',
+          platform: 'something-else',
+        },
+      })
+
+      expect(res.statusCode).toBe(400)
+      expect(res.body).toContain('Cannot update the platform property.')
+
+      // The whole batch must be rejected — theme should not have been written.
+      const config: HomebridgeConfig = await readJson(configFilePath)
+      const uiBlock = config.platforms.find((p: any) => p.platform === 'config') as any
+      expect(uiBlock.theme).not.toBe('blue')
+    })
+
+    it('rejects forbidden prototype-chain keys', async () => {
+      const before: HomebridgeConfig = await readJson(configFilePath)
+      const beforeUi = before.platforms.find((p: any) => p.platform === 'config') as any
+      const beforeTheme = beforeUi.theme
+
+      const res = await app.inject({
+        method: 'PATCH',
+        url: '/config-editor/ui',
+        headers: {
+          authorization,
+        },
+        payload: {
+          __proto__: 'hax',
+          constructor: 'hax',
+          prototype: 'hax',
+          theme: 'orange',
+        },
+      })
+
+      expect(res.statusCode).toBe(400)
+
+      // Whole batch must be rejected — theme should not have been written.
+      const config: HomebridgeConfig = await readJson(configFilePath)
+      const uiBlock = config.platforms.find((p: any) => p.platform === 'config') as any
+      expect(uiBlock.theme).toBe(beforeTheme)
+    })
+
+    it('rejects a dot-path that traverses a forbidden segment', async () => {
+      const before: HomebridgeConfig = await readJson(configFilePath)
+      const beforeUi = before.platforms.find((p: any) => p.platform === 'config') as any
+      const beforeCleanup = beforeUi.cleanup
+
+      const res = await app.inject({
+        method: 'PATCH',
+        url: '/config-editor/ui',
+        headers: {
+          authorization,
+        },
+        payload: {
+          'cleanup.__proto__.hax': 'pwned',
+        },
+      })
+
+      expect(res.statusCode).toBe(400)
+
+      const after: HomebridgeConfig = await readJson(configFilePath)
+      const afterUi = after.platforms.find((p: any) => p.platform === 'config') as any
+      expect(afterUi.cleanup).toEqual(beforeCleanup)
+      expect(afterUi.cleanup?.hax).toBeUndefined()
+    })
+
+    it('rejects a dot-path that traverses an inherited key', async () => {
+      const before: HomebridgeConfig = await readJson(configFilePath)
+      const beforeUi = before.platforms.find((p: any) => p.platform === 'config') as any
+
+      const res = await app.inject({
+        method: 'PATCH',
+        url: '/config-editor/ui',
+        headers: {
+          authorization,
+        },
+        payload: {
+          'toString. call': 'unhandled',
+        },
+      })
+
+      expect(res.statusCode).toBe(400)
+
+      const after: HomebridgeConfig = await readJson(configFilePath)
+      const afterUi = after.platforms.find((p: any) => p.platform === 'config') as any
+      expect(afterUi.toString).toBe(beforeUi.toString)
+      expect(Object.hasOwn(afterUi, 'toString')).toBe(false)
+    })
+
+    it('two concurrent PATCH calls both persist their keys', async () => {
+      // Without per-path serialisation in JsonFileStoreService, both calls
+      // would read the same baseline and the second write would drop the
+      // first call's key.
+      const [a, b] = await Promise.all([
+        app.inject({
+          method: 'PATCH',
+          url: '/config-editor/ui',
+          headers: { authorization },
+          payload: { 'parallelA.value': 1 },
+        }),
+        app.inject({
+          method: 'PATCH',
+          url: '/config-editor/ui',
+          headers: { authorization },
+          payload: { 'parallelB.value': 2 },
+        }),
+      ])
+      expect(a.statusCode).toBe(200)
+      expect(b.statusCode).toBe(200)
+
+      const config: HomebridgeConfig = await readJson(configFilePath)
+      const uiBlock = config.platforms.find((p: any) => p.platform === 'config') as any
+      expect(uiBlock.parallelA?.value).toBe(1)
+      expect(uiBlock.parallelB?.value).toBe(2)
+    })
+
+    it('no-ops on an empty body', async () => {
+      const before: HomebridgeConfig = await readJson(configFilePath)
+
+      const res = await app.inject({
+        method: 'PATCH',
+        url: '/config-editor/ui',
+        headers: {
+          authorization,
+        },
+        payload: {},
+      })
+
+      expect(res.statusCode).toBe(200)
+
+      const after: HomebridgeConfig = await readJson(configFilePath)
+      expect(after).toEqual(before)
+    })
+
+    it('returns 401 without an authorization token', async () => {
+      const res = await app.inject({
+        method: 'PATCH',
+        url: '/config-editor/ui',
+        payload: { theme: 'purple' },
+      })
+
+      expect(res.statusCode).toBe(401)
+    })
   })
 
   it('GET/PUT /config-editor/ui/plugins/hide-updates-for (should handle hide updates functionality)', async () => {
@@ -973,6 +1499,109 @@ describe('ConfigEditorController (e2e)', () => {
     expect(result).toContain('homebridge-valid-plugin')
     expect(result).toContain('homebridge-another-valid')
     expect(result).not.toContain('invalid-plugin')
+  })
+
+  it('GET/PUT /config-editor/ui/plugins/hide-child-bridge-setup-for (should handle hide child-bridge-setup functionality)', async () => {
+    // Test 1: Should return empty array initially
+    let res = await app.inject({
+      method: 'GET',
+      url: '/config-editor/ui/plugins/hide-child-bridge-setup-for',
+      headers: {
+        authorization,
+      },
+    })
+
+    expect(res.statusCode).toBe(200)
+    let result = res.json()
+    expect(Array.isArray(result)).toBe(true)
+    expect(result.length).toBe(0)
+
+    // Test 2: Should set hide child-bridge-setup list
+    const testPlugins = ['homebridge-test-plugin', 'homebridge-another-plugin']
+
+    res = await app.inject({
+      method: 'PUT',
+      url: '/config-editor/ui/plugins/hide-child-bridge-setup-for',
+      headers: {
+        authorization,
+      },
+      payload: {
+        body: testPlugins,
+      },
+    })
+
+    expect(res.statusCode).toBe(200)
+
+    // Test 3: Should return the set plugins
+    res = await app.inject({
+      method: 'GET',
+      url: '/config-editor/ui/plugins/hide-child-bridge-setup-for',
+      headers: {
+        authorization,
+      },
+    })
+
+    expect(res.statusCode).toBe(200)
+    result = res.json()
+    expect(Array.isArray(result)).toBe(true)
+    expect(result.length).toBe(2)
+    expect(result).toContain('homebridge-test-plugin')
+    expect(result).toContain('homebridge-another-plugin')
+
+    // Test 4: Should filter invalid plugin names
+    const mixedPlugins = ['homebridge-valid-plugin', 'invalid-plugin', '', 'homebridge-another-valid']
+
+    res = await app.inject({
+      method: 'PUT',
+      url: '/config-editor/ui/plugins/hide-child-bridge-setup-for',
+      headers: {
+        authorization,
+      },
+      payload: {
+        body: mixedPlugins,
+      },
+    })
+
+    expect(res.statusCode).toBe(200)
+
+    res = await app.inject({
+      method: 'GET',
+      url: '/config-editor/ui/plugins/hide-child-bridge-setup-for',
+      headers: {
+        authorization,
+      },
+    })
+
+    result = res.json()
+    expect(result.length).toBe(2)
+    expect(result).toContain('homebridge-valid-plugin')
+    expect(result).toContain('homebridge-another-valid')
+    expect(result).not.toContain('invalid-plugin')
+
+    // Test 5: Empty list should remove the key from config.json (via cleanUpUiConfig)
+    res = await app.inject({
+      method: 'PUT',
+      url: '/config-editor/ui/plugins/hide-child-bridge-setup-for',
+      headers: {
+        authorization,
+      },
+      payload: {
+        body: [],
+      },
+    })
+
+    expect(res.statusCode).toBe(200)
+
+    res = await app.inject({
+      method: 'GET',
+      url: '/config-editor/ui/plugins/hide-child-bridge-setup-for',
+      headers: {
+        authorization,
+      },
+    })
+
+    result = res.json()
+    expect(result.length).toBe(0)
   })
 
   it('GET/PUT /config-editor/ui/bridges/:username (should handle bridge configuration)', async () => {
@@ -1281,6 +1910,405 @@ describe('ConfigEditorController (e2e)', () => {
     // Verify it was saved to config.json
     const config: HomebridgeConfig = await readJson(configFilePath)
     expect(config.bridge.matter).toEqual(matterConfig)
+  })
+
+  it('PUT /config-editor/matter/enabled (should disable Matter in place, preserving the block + port)', async () => {
+    // Configure Matter first
+    await app.inject({
+      method: 'PUT',
+      path: '/config-editor/matter',
+      headers: { authorization },
+      payload: { port: 5540 },
+    })
+
+    const res = await app.inject({
+      method: 'PUT',
+      path: '/config-editor/matter/enabled',
+      headers: { authorization },
+      payload: { enabled: false },
+    })
+
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual({ enabled: false, externalsOnly: false })
+
+    // The block and port are preserved; only `enabled: false` is added (no teardown)
+    const config: HomebridgeConfig = await readJson(configFilePath)
+    expect(config.bridge.matter).toEqual({ port: 5540, enabled: false })
+  })
+
+  it('PUT /config-editor/matter/enabled (should re-enable Matter by clearing the flag)', async () => {
+    // Pre-seed a disabled-in-place Matter block
+    const seed: HomebridgeConfig = await readJson(configFilePath)
+    seed.bridge.matter = { port: 5540, enabled: false }
+    await writeJson(configFilePath, seed)
+
+    const res = await app.inject({
+      method: 'PUT',
+      path: '/config-editor/matter/enabled',
+      headers: { authorization },
+      payload: { enabled: true },
+    })
+
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual({ enabled: true, externalsOnly: false })
+
+    // The `enabled` flag is removed (present-without-flag means enabled); port kept
+    const config: HomebridgeConfig = await readJson(configFilePath)
+    expect(config.bridge.matter).toEqual({ port: 5540 })
+  })
+
+  it('PUT /config-editor/matter/enabled (should also clear externalsOnly when re-enabling)', async () => {
+    // Pre-seed: matter disabled in place + externalsOnly set. Even though the
+    // mock homebridge version has the protocolExternalsOnly flag off (writes
+    // wouldn't produce this shape), the reader and re-enable path tolerate it.
+    const seed: HomebridgeConfig = await readJson(configFilePath)
+    seed.bridge.matter = { port: 5540, enabled: false, externalsOnly: true } as any
+    await writeJson(configFilePath, seed)
+
+    const res = await app.inject({
+      method: 'PUT',
+      path: '/config-editor/matter/enabled',
+      headers: { authorization },
+      payload: { enabled: true },
+    })
+
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual({ enabled: true, externalsOnly: false })
+
+    // externalsOnly must be cleared too (validation would reject enabled + externalsOnly).
+    const config: HomebridgeConfig = await readJson(configFilePath)
+    expect(config.bridge.matter).toEqual({ port: 5540 })
+  })
+
+  it('PUT /config-editor/matter/enabled (should reject when Matter is not configured)', async () => {
+    // Default config has no bridge.matter
+    const res = await app.inject({
+      method: 'PUT',
+      path: '/config-editor/matter/enabled',
+      headers: { authorization },
+      payload: { enabled: false },
+    })
+
+    expect(res.statusCode).toBe(400)
+    expect(res.body).toContain('Matter is not configured')
+  })
+
+  it('GET /config-editor/hap (should return enabled=true when bridge.hap is unset)', async () => {
+    const res = await app.inject({
+      method: 'GET',
+      path: '/config-editor/hap',
+      headers: {
+        authorization,
+      },
+    })
+
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual({ enabled: true, externalsOnly: false, disableIdentifyingMaterial: false })
+  })
+
+  it('GET /config-editor/hap (should return enabled=false when bridge.hap=false, legacy boolean form)', async () => {
+    // Pre-seed config with bridge.hap=false (and matter configured so it's a valid state)
+    const config: HomebridgeConfig = await readJson(configFilePath)
+    ;(config.bridge as any).hap = false
+    config.bridge.matter = { port: 5540 }
+    await writeJson(configFilePath, config)
+
+    const res = await app.inject({
+      method: 'GET',
+      path: '/config-editor/hap',
+      headers: {
+        authorization,
+      },
+    })
+
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual({ enabled: false, externalsOnly: false, disableIdentifyingMaterial: false })
+  })
+
+  it('GET /config-editor/hap (should return enabled=true when bridge.hap=true explicitly)', async () => {
+    const config: HomebridgeConfig = await readJson(configFilePath)
+    ;(config.bridge as any).hap = true
+    await writeJson(configFilePath, config)
+
+    const res = await app.inject({
+      method: 'GET',
+      path: '/config-editor/hap',
+      headers: {
+        authorization,
+      },
+    })
+
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual({ enabled: true, externalsOnly: false, disableIdentifyingMaterial: false })
+  })
+
+  it('GET /config-editor/hap (should return enabled=false when bridge.hap is the nested object form)', async () => {
+    // The new homebridge runtime (>= 2.0.3-beta.26) writes the nested object
+    // form. The reader tolerates this even when the feature flag is off.
+    const config: HomebridgeConfig = await readJson(configFilePath)
+    ;(config.bridge as any).hap = { enabled: false }
+    config.bridge.matter = { port: 5540 }
+    await writeJson(configFilePath, config)
+
+    const res = await app.inject({
+      method: 'GET',
+      path: '/config-editor/hap',
+      headers: {
+        authorization,
+      },
+    })
+
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual({ enabled: false, externalsOnly: false, disableIdentifyingMaterial: false })
+  })
+
+  it('GET /config-editor/hap (should surface externalsOnly:true when set in the nested form)', async () => {
+    const config: HomebridgeConfig = await readJson(configFilePath)
+    ;(config.bridge as any).hap = { enabled: false, externalsOnly: true }
+    await writeJson(configFilePath, config)
+
+    const res = await app.inject({
+      method: 'GET',
+      path: '/config-editor/hap',
+      headers: {
+        authorization,
+      },
+    })
+
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual({ enabled: false, externalsOnly: true, disableIdentifyingMaterial: false })
+  })
+
+  it('GET /config-editor/hap (should surface disableIdentifyingMaterial:true when set)', async () => {
+    const config: HomebridgeConfig = await readJson(configFilePath)
+    config.bridge.hap = { disableIdentifyingMaterial: true }
+    await writeJson(configFilePath, config)
+
+    const res = await app.inject({
+      method: 'GET',
+      path: '/config-editor/hap',
+      headers: {
+        authorization,
+      },
+    })
+
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual({ enabled: true, externalsOnly: false, disableIdentifyingMaterial: true })
+  })
+
+  it('GET /config-editor/hap (should treat an empty hap object as enabled)', async () => {
+    const config: HomebridgeConfig = await readJson(configFilePath)
+    ;(config.bridge as any).hap = {}
+    await writeJson(configFilePath, config)
+
+    const res = await app.inject({
+      method: 'GET',
+      path: '/config-editor/hap',
+      headers: {
+        authorization,
+      },
+    })
+
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual({ enabled: true, externalsOnly: false, disableIdentifyingMaterial: false })
+  })
+
+  it('PUT /config-editor/hap (should allow disabling HAP even when Matter is not configured)', async () => {
+    // Default config has no bridge.matter. Disabling HAP here leaves the main
+    // bridge with no protocols enabled — this is now allowed; the bridge simply
+    // advertises nothing.
+    const res = await app.inject({
+      method: 'PUT',
+      path: '/config-editor/hap',
+      headers: {
+        authorization,
+      },
+      payload: { enabled: false },
+    })
+
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual({ enabled: false, externalsOnly: false, disableIdentifyingMaterial: false })
+
+    // bridge.hap should be persisted as false (legacy form on the older mock
+    // homebridge version that doesn't have the protocolExternalsOnly flag).
+    const config: HomebridgeConfig = await readJson(configFilePath)
+    expect(config.bridge.hap).toBe(false)
+    expect(config.bridge.matter).toBeUndefined()
+  })
+
+  it('PUT /config-editor/hap (should persist bridge.hap=false when Matter is configured)', async () => {
+    // Configure Matter first so disabling HAP is valid
+    await app.inject({
+      method: 'PUT',
+      path: '/config-editor/matter',
+      headers: {
+        authorization,
+      },
+      payload: { port: 5540 },
+    })
+
+    const res = await app.inject({
+      method: 'PUT',
+      path: '/config-editor/hap',
+      headers: {
+        authorization,
+      },
+      payload: { enabled: false },
+    })
+
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual({ enabled: false, externalsOnly: false, disableIdentifyingMaterial: false })
+
+    const config: HomebridgeConfig = await readJson(configFilePath)
+    expect(config.bridge.hap).toBe(false)
+    expect(config.bridge.matter).toEqual({ port: 5540 })
+  })
+
+  it('PUT /config-editor/hap (should delete the hap property when re-enabling)', async () => {
+    // Pre-seed: HAP disabled (legacy boolean form), Matter configured
+    const config: HomebridgeConfig = await readJson(configFilePath)
+    ;(config.bridge as any).hap = false
+    config.bridge.matter = { port: 5540 }
+    await writeJson(configFilePath, config)
+
+    const res = await app.inject({
+      method: 'PUT',
+      path: '/config-editor/hap',
+      headers: {
+        authorization,
+      },
+      payload: { enabled: true },
+    })
+
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual({ enabled: true, externalsOnly: false, disableIdentifyingMaterial: false })
+
+    // hap property should be removed (HAP enabled is the default — omit when on)
+    const updated: HomebridgeConfig = await readJson(configFilePath)
+    expect(updated.bridge.hap).toBeUndefined()
+  })
+
+  it('PUT /config-editor/hap (should also delete the nested hap object when re-enabling)', async () => {
+    // Pre-seed: nested form with enabled: false + externalsOnly: true
+    const config: HomebridgeConfig = await readJson(configFilePath)
+    ;(config.bridge as any).hap = { enabled: false, externalsOnly: true }
+    await writeJson(configFilePath, config)
+
+    const res = await app.inject({
+      method: 'PUT',
+      path: '/config-editor/hap',
+      headers: {
+        authorization,
+      },
+      payload: { enabled: true },
+    })
+
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual({ enabled: true, externalsOnly: false, disableIdentifyingMaterial: false })
+
+    // The whole property is dropped — externalsOnly: true cannot coexist with enabled: true.
+    const updated: HomebridgeConfig = await readJson(configFilePath)
+    expect(updated.bridge.hap).toBeUndefined()
+  })
+
+  it('PUT /config-editor/hap (should be a no-op when enabling and already enabled)', async () => {
+    // Default state: bridge.hap unset (i.e. enabled by default)
+    const before: HomebridgeConfig = await readJson(configFilePath)
+    expect(before.bridge.hap).toBeUndefined()
+
+    const res = await app.inject({
+      method: 'PUT',
+      path: '/config-editor/hap',
+      headers: {
+        authorization,
+      },
+      payload: { enabled: true },
+    })
+
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual({ enabled: true, externalsOnly: false, disableIdentifyingMaterial: false })
+
+    const after: HomebridgeConfig = await readJson(configFilePath)
+    expect(after.bridge.hap).toBeUndefined()
+  })
+
+  it('should enable the hapDisableIdentifyingMaterial feature flag from Homebridge 2.2.2-beta.0', () => {
+    homebridgeConfigService.homebridgeVersion = '2.2.1'
+    expect(homebridgeConfigService.getFeatureFlags().hapDisableIdentifyingMaterial).toBe(false)
+
+    homebridgeConfigService.homebridgeVersion = '2.2.2-beta.0'
+    expect(homebridgeConfigService.getFeatureFlags().hapDisableIdentifyingMaterial).toBe(true)
+
+    homebridgeConfigService.homebridgeVersion = '2.3.0'
+    expect(homebridgeConfigService.getFeatureFlags().hapDisableIdentifyingMaterial).toBe(true)
+  })
+
+  it('PUT /config-editor/hap (should persist and preserve disableIdentifyingMaterial)', async () => {
+    homebridgeConfigService.homebridgeVersion = '2.2.2-beta.0'
+
+    let res = await app.inject({
+      method: 'PUT',
+      path: '/config-editor/hap',
+      headers: { authorization },
+      payload: { enabled: true, disableIdentifyingMaterial: true, restart: false },
+    })
+
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual({ enabled: true, externalsOnly: false, disableIdentifyingMaterial: true })
+    let config: HomebridgeConfig = await readJson(configFilePath)
+    expect(config.bridge.hap).toEqual({ disableIdentifyingMaterial: true })
+
+    // Older UI clients omit the new field when toggling HAP. Preserve the
+    // configured preference across both transitions.
+    res = await app.inject({
+      method: 'PUT',
+      path: '/config-editor/hap',
+      headers: { authorization },
+      payload: { enabled: false, restart: false },
+    })
+
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual({ enabled: false, externalsOnly: false, disableIdentifyingMaterial: true })
+    config = await readJson(configFilePath)
+    expect(config.bridge.hap).toEqual({ enabled: false, disableIdentifyingMaterial: true })
+
+    res = await app.inject({
+      method: 'PUT',
+      path: '/config-editor/hap',
+      headers: { authorization },
+      payload: { enabled: true, restart: false },
+    })
+
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual({ enabled: true, externalsOnly: false, disableIdentifyingMaterial: true })
+    config = await readJson(configFilePath)
+    expect(config.bridge.hap).toEqual({ disableIdentifyingMaterial: true })
+
+    res = await app.inject({
+      method: 'PUT',
+      path: '/config-editor/hap',
+      headers: { authorization },
+      payload: { enabled: true, disableIdentifyingMaterial: false, restart: false },
+    })
+
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual({ enabled: true, externalsOnly: false, disableIdentifyingMaterial: false })
+    config = await readJson(configFilePath)
+    expect(config.bridge.hap).toBeUndefined()
+  })
+
+  it('PUT /config-editor/hap (should reject non-boolean disableIdentifyingMaterial)', async () => {
+    homebridgeConfigService.homebridgeVersion = '2.2.2-beta.0'
+
+    const res = await app.inject({
+      method: 'PUT',
+      path: '/config-editor/hap',
+      headers: { authorization },
+      payload: { enabled: true, disableIdentifyingMaterial: 'yes', restart: false },
+    })
+
+    expect(res.statusCode).toBe(400)
+    expect(res.body).toContain('disableIdentifyingMaterial must be a boolean')
   })
 
   it('GET/PUT /config-editor/ui/bridges/:username/scheduled-restart-cron (should handle scheduled restart cron)', async () => {

@@ -1,6 +1,6 @@
 import type { ServiceTypeX } from '@/app/core/accessories/accessories.interfaces'
 
-import { MatterBrightness, MatterDeviceType, RvcOperationalState, RvcRunMode } from './matter-device.constants'
+import { MatterBrightness, MatterDeviceType, RvcOperationalState, RvcRunMode, WaterValveState } from './matter-device.constants'
 
 /**
  * Check if a device is an OnOff type (light, switch, or plug-in unit)
@@ -328,6 +328,18 @@ export function getLightSensorIlluminance(service: ServiceTypeX): number {
 }
 
 /**
+ * Get the active power reading (in watts)
+ * Matter stores ElectricalPowerMeasurement.activePower in milliwatts
+ */
+export function getActivePowerWatts(service: ServiceTypeX): number | null {
+  const activePower = service.clusters?.electricalPowerMeasurement?.activePower
+  if (activePower === null || activePower === undefined || typeof activePower !== 'number') {
+    return null
+  }
+  return activePower / 1000 // Convert from milliwatts to watts
+}
+
+/**
  * Get temperature sensor value (in °C)
  * Matter stores temperature in hundredths of °C
  */
@@ -524,6 +536,51 @@ export async function toggleWindowCovering(service: ServiceTypeX): Promise<void>
     await setWindowCoveringPosition(service, 0) // Close
   } else {
     await setWindowCoveringPosition(service, 100) // Open
+  }
+}
+
+// ============================================================================
+// Water Valve Utility Functions
+// ============================================================================
+
+/**
+ * Get water valve state
+ * 0 = Closed, 1 = Open, 2 = Transitioning
+ */
+export function getWaterValveState(service: ServiceTypeX): number {
+  return service.clusters?.valveConfigurationAndControl?.currentState ?? WaterValveState.Closed
+}
+
+/**
+ * Check if the water valve is open (or moving towards open)
+ */
+export function isWaterValveOpen(service: ServiceTypeX): boolean {
+  const state = getWaterValveState(service)
+  return state === WaterValveState.Open
+    || (state === WaterValveState.Transitioning
+      && service.clusters?.valveConfigurationAndControl?.targetState === WaterValveState.Open)
+}
+
+/**
+ * Toggle water valve open/closed
+ * Setting targetState maps to the valve's open/close command in Homebridge,
+ * so plugin handlers are invoked.
+ */
+export async function toggleWaterValve(service: ServiceTypeX): Promise<void> {
+  const cluster = service.getCluster?.('valveConfigurationAndControl')
+
+  if (!cluster) {
+    const error = new Error('ValveConfigurationAndControl cluster not found')
+    console.error(error.message)
+    throw error
+  }
+
+  const targetState = isWaterValveOpen(service) ? WaterValveState.Closed : WaterValveState.Open
+  try {
+    await cluster.setAttributes({ targetState })
+  } catch (error) {
+    console.error(`Failed to ${targetState === WaterValveState.Open ? 'open' : 'close'} water valve:`, error)
+    throw error
   }
 }
 
@@ -738,21 +795,21 @@ export function getPm10Value(service: ServiceTypeX): number | null {
  * Get Carbon Monoxide concentration value (ppm)
  */
 export function getCarbonMonoxideValue(service: ServiceTypeX): number | null {
-  return (service.clusters as any)?.carbonMonoxideConcentrationMeasurement?.measuredValue ?? null
+  return service.clusters?.carbonMonoxideConcentrationMeasurement?.measuredValue ?? null
 }
 
 /**
  * Get Nitrogen Dioxide concentration value (ppb)
  */
 export function getNitrogenDioxideValue(service: ServiceTypeX): number | null {
-  return (service.clusters as any)?.nitrogenDioxideConcentrationMeasurement?.measuredValue ?? null
+  return service.clusters?.nitrogenDioxideConcentrationMeasurement?.measuredValue ?? null
 }
 
 /**
  * Get Ozone concentration value (ppb)
  */
 export function getOzoneValue(service: ServiceTypeX): number | null {
-  return (service.clusters as any)?.ozoneConcentrationMeasurement?.measuredValue ?? null
+  return service.clusters?.ozoneConcentrationMeasurement?.measuredValue ?? null
 }
 
 /**
@@ -766,12 +823,19 @@ export function hasConcentrationData(service: ServiceTypeX): boolean {
     || getOzoneValue(service) !== null
 }
 
+type ConcentrationClusterName
+  = | 'pm25ConcentrationMeasurement'
+    | 'pm10ConcentrationMeasurement'
+    | 'carbonMonoxideConcentrationMeasurement'
+    | 'nitrogenDioxideConcentrationMeasurement'
+    | 'ozoneConcentrationMeasurement'
+
 /**
  * Get the unit for a concentration cluster
  * measurementUnit: 0 = PPM, 1 = PPB, 2 = PPT, 3 = mg/m³, 4 = µg/m³
  */
-export function getConcentrationUnit(service: ServiceTypeX, clusterName: string): string {
-  const cluster = (service.clusters as any)?.[clusterName]
+export function getConcentrationUnit(service: ServiceTypeX, clusterName: ConcentrationClusterName): string {
+  const cluster = service.clusters?.[clusterName]
   if (cluster?.measurementUnit !== undefined) {
     switch (cluster.measurementUnit) {
       case 0: return 'ppm'

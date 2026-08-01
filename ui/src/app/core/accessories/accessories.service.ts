@@ -11,18 +11,22 @@ import { takeUntil } from 'rxjs/operators'
 import { AccessoryLayout, AccessoryLayoutService, ServiceTypeX } from '@/app/core/accessories/accessories.interfaces'
 import { AccessoryInfoComponent } from '@/app/core/accessories/accessory-info/accessory-info.component'
 import { AuthService } from '@/app/core/auth/auth.service'
-import { ApiService } from '@/app/core/communication/api.service'
+import { CachedAccessoriesCacheService } from '@/app/core/caching/cached-accessories-cache.service'
+import { ServerPairingsCacheService } from '@/app/core/caching/server-pairings-cache.service'
 import { IoNamespace, WsService } from '@/app/core/communication/ws.service'
 import { ACCESSORY_INFO_MODAL_DATA } from '@/app/core/modal-data-tokens'
+import { HttpErrorService } from '@/app/core/utilities/http-error.service'
 
 @Injectable({
   providedIn: 'root',
 })
 export class AccessoriesService {
   private injector = inject(EnvironmentInjector)
-  private $api = inject(ApiService)
+  private $accessoryCache = inject(CachedAccessoriesCacheService)
+  private $pairingsCache = inject(ServerPairingsCacheService)
   private $auth = inject(AuthService)
   private $destroyRef = inject(DestroyRef)
+  private $errors = inject(HttpErrorService)
   private $modal = inject(NgbModal)
   private $toastr = inject(ToastrService)
   private $translate = inject(TranslateService)
@@ -33,6 +37,10 @@ export class AccessoriesService {
   private combinedServiceIds = new Set<string>()
   private io!: IoNamespace
   private stop$ = new Subject<void>()
+  // True between `start()` and `stop()`. Guards the `accessories-data` handler
+  // so an in-flight payload landing after a session stops can't push stale
+  // services to subscribers.
+  private sessionActive = false
   private hiddenTypes = new Set([
     'InputSource',
     'LockManagement',
@@ -40,6 +48,7 @@ export class AccessoriesService {
     'ProtocolInformation',
     'NFCAccess',
     'BridgedNode',
+    'History', // Eve History
   ])
 
   public layoutSaved = new Subject()
@@ -65,16 +74,30 @@ export class AccessoriesService {
   }
 
   private async loadCachedData(): Promise<void> {
-    try {
-      this.accessoryCache = await this.$api.get('/server/cached-accessories')
-    } catch (error) {
+    // Show a single toast on first failure rather than per-cache, so a
+    // backend that's down across the board doesn't fire two error toasts
+    // in a row. Failures here mean the Accessory Info modal will be
+    // missing data — without surfacing it, the user just sees a blank
+    // panel and assumes the feature is broken.
+    let surfaced = false
+    const handle = (error: any) => {
       console.error(error)
+      if (!surfaced) {
+        surfaced = true
+        this.$toastr.warning(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_warning'))
+      }
     }
 
     try {
-      this.pairingCache = await this.$api.get('/server/pairings')
+      this.accessoryCache = await this.$accessoryCache.getHap()
     } catch (error) {
-      console.error(error)
+      handle(error)
+    }
+
+    try {
+      this.pairingCache = await this.$pairingsCache.get()
+    } catch (error) {
+      handle(error)
     }
   }
 
@@ -97,22 +120,44 @@ export class AccessoriesService {
     try {
       const result = await ref.result
 
-      // Apply saved values to the current service object in the room
+      // Apply saved values to the current service object in the room.
       // The original service reference may have been replaced by an accessories-data
-      // event during the modal close animation, so find the current one by uniqueId
+      // event during the modal close animation, so find the current one by uniqueId.
       const currentService = this.rooms()
         .flatMap(r => r.services)
         .find(s => s.uniqueId === service.uniqueId) as ServiceTypeX | undefined
 
       const target = currentService || service
-      target.customName = result.customName
-      target.customType = result.customType
-      target.hidden = result.hidden
-      target.onDashboard = result.onDashboard
+
+      // Build a NEW service object carrying the saved values rather than mutating
+      // `target` in place. The accessory tile is OnPush with a signal `input()`, so
+      // re-emitting the rooms array while the service keeps the same reference only
+      // re-checks the page — not the tile. The custom type (and therefore the icon)
+      // would stay stale until the next live data event or a manual page refresh.
+      // Swapping in a fresh reference changes the tile's input identity and forces it
+      // to re-render now.
+      const updated = {
+        ...target,
+        customName: result.customName,
+        customType: result.customType,
+        hidden: result.hidden,
+        onDashboard: result.onDashboard,
+      } as ServiceTypeX
+
+      // Keep the flat accessories list in sync so later parses/refreshes build on the
+      // new reference instead of resurrecting the stale one.
+      const flatIndex = this.accessories.services.findIndex(s => s.uniqueId === updated.uniqueId)
+      if (flatIndex !== -1) {
+        this.accessories.services[flatIndex] = updated
+      }
+
+      // Replace the service reference inside the rooms signal so the OnPush tile re-renders.
+      this.rooms.update(rooms => rooms.map(room => ({
+        ...room,
+        services: room.services.map(s => (s.uniqueId === updated.uniqueId ? updated : s)),
+      })))
 
       this.saveLayout()
-      // Trigger rooms signal update so OnPush components re-render
-      this.rooms.update(rooms => [...rooms])
     } catch {
       // Modal dismissed - do not save
     }
@@ -128,6 +173,20 @@ export class AccessoriesService {
     this.stop$.next()
     this.stop$.complete()
 
+    // Mark the session inactive so any in-flight `accessories-data` event that
+    // lands between `io.end()` and the socket actually closing is dropped
+    // instead of pushing stale services to subscribers.
+    //
+    // The public `accessoryData`/`layoutSaved` Subjects are deliberately NOT
+    // completed/reassigned here. This service is a root singleton and its
+    // consumers (accessories page, control modal, dashboard widget) subscribe
+    // once via `takeUntilDestroyed` and never re-subscribe. Completing the
+    // Subjects on stop killed those subscriptions on the first
+    // `accessories-reload-required` reload, so a late-discovered bridge was
+    // sorted into the rooms but never re-added to the bridge filter — hiding
+    // the whole bridge until a manual page refresh.
+    this.sessionActive = false
+
     this.io?.end?.()
     this.rooms.set([])
     this.accessories = { services: [] }
@@ -136,7 +195,8 @@ export class AccessoriesService {
     this.accessoryLayout = undefined as any
     this.originalLayout = undefined as any
 
-    // Reset for next session
+    // Reset the internal unsubscribe channel for the next session. The public
+    // Subjects persist for the lifetime of this singleton service.
     this.stop$ = new Subject<void>()
   }
 
@@ -146,6 +206,7 @@ export class AccessoriesService {
   public async start() {
     this.hapReadyForControl = false
     this.matterReadyForControl = false
+    this.sessionActive = true
 
     // Connect to the socket endpoint
     this.io = this.$ws.connectToNamespace('accessories')
@@ -153,20 +214,22 @@ export class AccessoriesService {
     // Load the room layout first
     await this.loadLayout()
 
-    // Subscribe for reconnections
+    // Subscribe for reconnections — ReplaySubject(1) on `connected` ensures this
+    // fires both for fresh connections and when the namespace is reused while
+    // already connected, so no synchronous fallback is needed.
     this.io.connected!
       .pipe(takeUntil(this.stop$))
       .subscribe(() => {
         this.io.socket.emit('get-accessories')
       })
 
-    // Check if already connected and initialize immediately
-    if (this.io.socket.connected) {
-      this.io.socket.emit('get-accessories')
-    }
-
     // Subscribe to accessory events
     this.io.socket.on('accessories-data', (data: ServiceType[]) => {
+      // Drop events that arrive after the session was stopped (e.g. an
+      // in-flight payload landing between `stop()` and the socket closing).
+      if (!this.sessionActive) {
+        return
+      }
       this.parseServices(data)
       this.combineRelatedServices()
       this.generateHelpers()
@@ -186,10 +249,15 @@ export class AccessoriesService {
       this.accessoryData.next(data)
     })
 
-    // When a new instance is available, do a self reload
-    this.io.socket.on('accessories-reload-required', async () => {
-      this.stop()
-      await this.start()
+    // When a new instance is discovered, reload accessory data over the
+    // existing socket instead of tearing the session down and back up.
+    // A full stop()/start() re-binds every socket handler on the cached
+    // socket (the previous handlers are never removed), so each reload
+    // doubled the live listeners — and because each fired another reload, the
+    // count grew with every late-discovered bridge. Re-fetching in place keeps
+    // the single set of handlers; parseServices() merges the new bridge in.
+    this.io.socket.on('accessories-reload-required', () => {
+      this.io.socket.emit('accessory-control', { refresh: true })
     })
 
     // When only Matter accessories need to reload
@@ -259,7 +327,7 @@ export class AccessoriesService {
         next: () => this.layoutSaved.next(undefined),
         error: (error) => {
           console.error(error)
-          this.$toastr.error(error.message, this.$translate.instant('toast.title_error'))
+          this.$toastr.error(this.$errors.toToastMessage(error), this.$translate.instant('toast.title_error'))
         },
       })
   }

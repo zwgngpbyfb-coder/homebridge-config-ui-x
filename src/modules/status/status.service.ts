@@ -90,7 +90,7 @@ export class StatusService {
         this.getMemoryUsagePoint()
       }, 10000)
     } else {
-      this.logger.warn('Server metrics monitoring disabled.')
+      this.logger.debug('Server metrics monitoring disabled.')
     }
 
     this.homebridgeIpcService.on('serverStatusUpdate', (data: HomebridgeStatusUpdate) => {
@@ -150,13 +150,15 @@ export class StatusService {
    * Get the current CPU temperature using systeminformation.cpuTemperature
    */
   private async getCpuTemp() {
-    const cpuTempData = await cpuTemperature()
-
-    if (cpuTempData.main === -1 && this.configService.ui.temp) {
+    // An explicitly configured temperature file always wins - auto-detection
+    // can read the wrong sensor entirely on some platforms (e.g. Intel macOS
+    // reporting ~40°C too high), and previously the override only engaged
+    // when auto-detection failed outright, never when it was wrong (#2896)
+    if (this.configService.ui.temp) {
       return this.getCpuTempLegacy()
     }
 
-    return cpuTempData
+    return cpuTemperature()
   }
 
   /**
@@ -225,6 +227,27 @@ export class StatusService {
   }
 
   /**
+   * Aggregated init payload for the dashboard page — collapses the
+   * historical two-event load (`get-dashboard-layout` + an optional
+   * `get-raspberry-pi-throttled-status`) into a single WS round-trip.
+   * `rpiThrottled` is only attached when the host is actually a Raspberry
+   * Pi; non-Pi clients see `{ layout }` and the field is absent.
+   */
+  public async getDashboardInit(): Promise<{ layout: any, rpiThrottled?: Record<string, boolean> }> {
+    const layout = await this.getDashboardLayout()
+    if (!this.configService.runningOnRaspberryPi) {
+      return { layout }
+    }
+    try {
+      const rpiThrottled = await this.getRaspberryPiThrottledStatus()
+      return { layout, rpiThrottled }
+    } catch (e) {
+      this.logger.debug(`Failed to attach Raspberry Pi throttled status to dashboard init: ${e.message}.`)
+      return { layout }
+    }
+  }
+
+  /**
    * Saves the current dashboard layout
    */
   public async setDashboardLayout(layout: any) {
@@ -280,8 +303,26 @@ export class StatusService {
       pin: this.configService.homebridgeConfig.bridge.pin,
       setupUri: await this.serverService.getSetupCode(),
       paired: this.serverService.paired,
+      hap: this.getHapInfo(),
       matter: this.matterInfo,
     }
+  }
+
+  private getHapInfo() {
+    const hap = this.configService.homebridgeConfig.bridge.hap
+    // Tolerate both the legacy boolean form (`hap: false`) and the nested
+    // object form (`hap: { enabled: false, externalsOnly: true }`). The
+    // bridge accessory itself is "enabled" only when the protocol is on
+    // AND externalsOnly is not set.
+    let enabled = true
+    let externalsOnly = false
+    if (hap === false) {
+      enabled = false
+    } else if (typeof hap === 'object' && hap !== null) {
+      enabled = hap.enabled !== false
+      externalsOnly = hap.externalsOnly === true
+    }
+    return { enabled, externalsOnly }
   }
 
   /**
@@ -297,6 +338,7 @@ export class StatusService {
       setupUri: this.serverService.setupCode,
       packageVersion: this.configService.package.version,
       paired: this.serverService.paired,
+      hap: this.getHapInfo(),
       matter: this.matterInfo,
     }
   }
@@ -308,15 +350,25 @@ export class StatusService {
    */
   public async watchStats(client: any) {
     let homebridgeStatusInterval: NodeJS.Timeout
+    // Closure-scoped flag flipped by `onEnd`. The subscription callback
+    // is async and awaits `getHomebridgeStats()`; without this check
+    // the emit could land on a disconnected client (or fire after the
+    // socket was reused by another component).
+    let disposed = false
 
     client.emit('homebridge-status', await this.getHomebridgeStats())
 
     const homebridgeStatusChangeSub: Subscription = this.homebridgeStatusChange.subscribe(async () => {
-      client.emit('homebridge-status', await this.getHomebridgeStats())
+      const stats = await this.getHomebridgeStats()
+      if (disposed) {
+        return
+      }
+      client.emit('homebridge-status', stats)
     })
 
     // Cleanup on disconnect
     const onEnd = () => {
+      disposed = true
       client.removeAllListeners('end')
       client.removeAllListeners('disconnect')
 
@@ -343,6 +395,7 @@ export class StatusService {
       paired: this.serverService.paired,
       packageVersion: this.configService.package.version,
       status: await this.checkHomebridgeStatus(),
+      hap: this.getHapInfo(),
       matter: this.matterInfo,
     }
   }
@@ -439,6 +492,76 @@ export class StatusService {
    */
   public async getHomebridgeVersion() {
     return this.pluginsService.getHomebridgePackage()
+  }
+
+  /**
+   * Aggregated payload for the dashboard "Update Info" widget.
+   * Replaces 6 separate WS calls + 1 HTTP call on widget load.
+   * Per-field null on rejection so a single upstream failure doesn't
+   * fail the whole call.
+   */
+  public async getVersionOverview() {
+    const [
+      serverInfoResult,
+      nodeResult,
+      homebridgeResult,
+      homebridgeUiResult,
+      outOfDatePluginsResult,
+      installedPluginsResult,
+    ] = await Promise.allSettled([
+      this.getHomebridgeServerInfo(),
+      this.getNodeVersionInfo(),
+      this.pluginsService.getHomebridgePackage(),
+      this.pluginsService.getHomebridgeUiPackage(),
+      this.pluginsService.getOutOfDatePlugins(),
+      this.pluginsService.getInstalledPlugins(),
+    ])
+
+    const settled = <T>(result: PromiseSettledResult<T>, label: string, fallback: T): T => {
+      if (result.status === 'fulfilled') {
+        return result.value
+      }
+      this.logger.error(`Failed to load ${label} for version overview as ${result.reason?.message ?? result.reason}.`)
+      return fallback
+    }
+
+    const serverInfo = settled(serverInfoResult, 'server info', null)
+    const node = settled(nodeResult, 'node version info', null)
+    const homebridge = settled(homebridgeResult, 'homebridge package', null)
+    const homebridgeUi = settled(homebridgeUiResult, 'homebridge-ui package', null)
+    const outOfDatePlugins = settled(outOfDatePluginsResult, 'out-of-date plugins', [])
+    const installedPlugins = settled(installedPluginsResult, 'installed plugins', [])
+
+    // hbV2Ready: every non-ui plugin's `engines.homebridge` accepts a v2 range.
+    // Cheap because installedPlugins is already memoised in PluginsService.
+    const hbV2Ready = installedPlugins
+      .filter(p => p.name !== 'homebridge-config-ui-x')
+      .every((p) => {
+        const hbEngines = p.engines?.homebridge?.split('||').map(s => s.trim()) || []
+        return hbEngines.some(v => v.startsWith('^2') || v.startsWith('>=2'))
+      })
+
+    // Only fetch docker details when actually running in docker (matches
+    // the frontend's previous gating). Done after the parallel batch so we
+    // can read serverInfo. Adds at most one extra round trip on docker.
+    let docker = null
+    if (serverInfo?.homebridgeRunningInDocker) {
+      try {
+        docker = await this.getDockerDetails()
+      } catch (e) {
+        this.logger.error(`Failed to load docker details for version overview as ${e.message}.`)
+      }
+    }
+
+    return {
+      serverInfo,
+      node,
+      homebridge,
+      homebridgeUi,
+      outOfDatePlugins,
+      docker,
+      hbV2Ready,
+    }
   }
 
   /**

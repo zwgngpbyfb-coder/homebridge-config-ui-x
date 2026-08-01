@@ -9,6 +9,8 @@ import { ToastrService } from 'ngx-toastr'
 import { Observable } from 'rxjs'
 
 import { AuthService } from '@/app/core/auth/auth.service'
+import { PluginsCacheService } from '@/app/core/caching/plugins-cache.service'
+import { ServerPairingsCacheService } from '@/app/core/caching/server-pairings-cache.service'
 import { ApiService } from '@/app/core/communication/api.service'
 import { IoNamespace, WsService } from '@/app/core/communication/ws.service'
 import { RestartHomebridgeComponent } from '@/app/core/components/restart-homebridge/restart-homebridge.component'
@@ -46,6 +48,8 @@ export class PluginsComponent implements OnInit, OnDestroy, CanComponentDeactiva
   private $auth = inject(AuthService)
   private $modal = inject(NgbModal)
   private $plugin = inject(ManagePluginsService)
+  private $pluginsCache = inject(PluginsCacheService)
+  private $pairingsCache = inject(ServerPairingsCacheService)
   private $router = inject(Router)
   private $settings = inject(SettingsService)
   private $toastr = inject(ToastrService)
@@ -67,6 +71,11 @@ export class PluginsComponent implements OnInit, OnDestroy, CanComponentDeactiva
   // Other properties
   private readonly isSearchMode = signal(false)
   private io!: IoNamespace
+  // Dedupes concurrent loads — without this, the websocket-connected subscriber
+  // and the router NavigationEnd subscriber both fire `loadInstalledPlugins()`
+  // on a fresh mount, doubling the work and (worse) sometimes leaving the grid
+  // briefly rendered with metadata-less plugin objects (#2806-adjacent).
+  private inFlightLoad?: Promise<Plugin[] | undefined>
   public readonly isAdmin = this.$auth.user.admin
   public form = new FormGroup({
     query: new FormControl<string>(''),
@@ -92,11 +101,6 @@ export class PluginsComponent implements OnInit, OnDestroy, CanComponentDeactiva
       void this.initialize()
     })
 
-    // If already connected, initialize immediately
-    if (this.io.socket.connected) {
-      void this.initialize()
-    }
-
     this.io.socket.on('child-bridge-status-update', (data) => {
       const existingBridge = this.childBridges().find(x => x.username === data.username)
       if (existingBridge) {
@@ -120,8 +124,8 @@ export class PluginsComponent implements OnInit, OnDestroy, CanComponentDeactiva
   }
 
   public async search(): Promise<void> {
-    this.installedPlugins.set([])
     this.loading.set(true)
+    this.installedPlugins.set([])
     this.showExitButton.set(true)
 
     try {
@@ -133,24 +137,26 @@ export class PluginsComponent implements OnInit, OnDestroy, CanComponentDeactiva
       // If the user has the unscoped version installed, but not the scoped version, then hide the scoped version
       const hiddenPlugins = new Set<string>()
       const pluginMap = new Map(data.map((plugin: Plugin) => [plugin.name, plugin]))
-      this.installedPlugins.set(data
-        .reduce((acc: Plugin[], x: Plugin) => {
-          if (x.name === 'homebridge-config-ui-x' || hiddenPlugins.has(x.name)) {
-            return acc
-          }
-          if (x.newHbScope) {
-            const y = x.newHbScope.to
-            const yExists = pluginMap.has(y)
-            if (x.installedVersion || !yExists) {
-              hiddenPlugins.add(y)
-              acc.push(x)
-            }
-          } else {
+      const filtered = data.reduce((acc: Plugin[], x: Plugin) => {
+        if (x.name === 'homebridge-config-ui-x' || hiddenPlugins.has(x.name)) {
+          return acc
+        }
+        if (x.newHbScope) {
+          const y = x.newHbScope.to
+          const yExists = pluginMap.has(y)
+          if (x.installedVersion || !yExists) {
+            hiddenPlugins.add(y)
             acc.push(x)
           }
-          return acc
-        }, []))
-      await this.appendMetaInfo()
+        } else {
+          acc.push(x)
+        }
+        return acc
+      }, [])
+
+      // Populate metadata before publishing so cards render fully-formed.
+      await this.appendMetaInfo(filtered)
+      this.installedPlugins.set(filtered)
     } catch (error) {
       this.isSearchMode.set(false)
       console.error(error)
@@ -198,10 +204,7 @@ export class PluginsComponent implements OnInit, OnDestroy, CanComponentDeactiva
       window.document.querySelector('body')?.classList.remove('bg-black')
       this.tab.set('main')
       this.showSearchBar.set(true)
-      const input = this.searchInput()
-      if (input) {
-        setTimeout(() => input.nativeElement.focus(), 0)
-      }
+      setTimeout(() => this.searchInput()?.nativeElement.focus(), 0)
     }
   }
 
@@ -366,45 +369,36 @@ export class PluginsComponent implements OnInit, OnDestroy, CanComponentDeactiva
     }
   }
 
-  private async loadInstalledPlugins(): Promise<Plugin[] | undefined> {
+  private loadInstalledPlugins(): Promise<Plugin[] | undefined> {
+    // Share a single in-flight load across concurrent triggers (ws-connected
+    // subscribe + NavigationEnd both fire on a fresh mount).
+    if (this.inFlightLoad) {
+      return this.inFlightLoad
+    }
+    this.inFlightLoad = this.runLoadInstalledPlugins()
+      .finally(() => {
+        this.inFlightLoad = undefined
+      })
+    return this.inFlightLoad
+  }
+
+  private async runLoadInstalledPlugins(): Promise<Plugin[] | undefined> {
     this.form.setValue({ query: '' })
     this.showExitButton.set(false)
-    this.installedPlugins.set([])
     this.loading.set(true)
+    this.installedPlugins.set([])
     this.mainError.set(false)
 
     try {
-      const installedPlugins = await this.$api.get<Plugin[]>('/plugins')
-      this.installedPlugins.set(installedPlugins.filter((x: Plugin) => x.name !== 'homebridge-config-ui-x'))
-      await this.appendMetaInfo()
+      const installedPlugins = await this.$pluginsCache.get()
+      const plugins = installedPlugins.filter((x: Plugin) => x.name !== 'homebridge-config-ui-x')
 
-      // Multi-criteria sorting
-      const sortedList = this.installedPlugins().sort((a, b) => {
-        // Priority 1: updateAvailable (=true)
-        // Priority 2: newHbScope (=true)
-        // Priority 3: disabled (=false)
-        // Priority 4: isConfigured (=false) - unconfigured plugins need setup
-        // Priority 5: hasChildBridgesUnpaired (=true) - unpaired bridges need pairing
-        // Priority 6: hasChildBridges (=false)
-        // Create sort keys for better performance
-        const aScore = (a.updateAvailable ? 1000 : 0)
-          + (a.newHbScope ? 100 : 0)
-          + (a.disabled ? -10 : 0)
-          + (a.isConfigured ? -20 : 0)
-          + (a.hasChildBridgesUnpaired ? 5 : 0)
-          + (a.hasChildBridges && this.$settings.env.recommendChildBridges ? -1 : 0)
+      // Populate per-plugin metadata BEFORE publishing to the signal so the
+      // grid never renders with `plugin.isConfigured === undefined`, which
+      // would flash the "needs setup" icon on every card (#2806-adjacent).
+      await this.appendMetaInfo(plugins)
 
-        const bScore = (b.updateAvailable ? 1000 : 0)
-          + (b.newHbScope ? 100 : 0)
-          + (b.disabled ? -10 : 0)
-          + (b.isConfigured ? -20 : 0)
-          + (b.hasChildBridgesUnpaired ? 5 : 0)
-          + (b.hasChildBridges && this.$settings.env.recommendChildBridges ? -1 : 0)
-
-        // Compare scores first, then fallback to name
-        return aScore !== bScore ? bScore - aScore : a.name.localeCompare(b.name)
-      })
-
+      const sortedList = this.sortPlugins(plugins)
       this.installedPlugins.set(sortedList)
       return sortedList
     } catch (error) {
@@ -418,49 +412,118 @@ export class PluginsComponent implements OnInit, OnDestroy, CanComponentDeactiva
     }
   }
 
-  private async appendMetaInfo(): Promise<void> {
+  private sortPlugins(plugins: Plugin[]): Plugin[] {
+    const recommendChildBridges = this.$settings.env.recommendChildBridges
+    const hideChildBridgeSetupFor = this.$settings.env.plugins?.hideChildBridgeSetupFor ?? []
+
+    // True when a plugin shouldn't be nudged toward a child bridge — either it
+    // already runs on one, or the user opted it out via `hideChildBridgeSetupFor`.
+    // Such plugins sink below ones that still need setting up, so we only keep a
+    // plugin prioritised when it's both not on a child bridge AND not opted out
+    // (and only while child-bridge recommendations are enabled at all).
+    const deprioritiseChildBridge = (plugin: Plugin): boolean =>
+      recommendChildBridges
+      && (plugin.hasChildBridges || hideChildBridgeSetupFor.includes(plugin.name))
+
+    // Multi-criteria sorting
+    // Priority 1: updateAvailable (=true)
+    // Priority 2: newHbScope (=true)
+    // Priority 3: disabled (=false)
+    // Priority 4: isConfigured (=false) - unconfigured plugins need setup
+    // Priority 5: hasChildBridgesUnpaired (=true) - unpaired bridges need pairing
+    // Priority 6: needs child bridge setup (not on a bridge and not opted out)
+    return [...plugins].sort((a, b) => {
+      const aScore = (a.updateAvailable ? 1000 : 0)
+        + (a.newHbScope ? 100 : 0)
+        + (a.disabled ? -10 : 0)
+        + (a.isConfigured ? -20 : 0)
+        + (a.hasChildBridgesUnpaired ? 5 : 0)
+        + (deprioritiseChildBridge(a) ? -1 : 0)
+
+      const bScore = (b.updateAvailable ? 1000 : 0)
+        + (b.newHbScope ? 100 : 0)
+        + (b.disabled ? -10 : 0)
+        + (b.isConfigured ? -20 : 0)
+        + (b.hasChildBridgesUnpaired ? 5 : 0)
+        + (deprioritiseChildBridge(b) ? -1 : 0)
+
+      // Compare scores first, then fallback to name
+      return aScore !== bScore ? bScore - aScore : a.name.localeCompare(b.name)
+    })
+  }
+
+  private async appendMetaInfo(plugins: Plugin[]): Promise<void> {
     if (!this.isAdmin) {
       return
     }
 
-    // Also get the current configuration for each plugin
-    await Promise.all(this.installedPlugins()
-      .filter(plugin => plugin.installedVersion)
-      .map(async (plugin: Plugin) => {
-        try {
-          // Adds some extra properties to the plugin object for the plugin card
-          const configBlocks = await this.$api.get<any[]>(`/config-editor/plugin/${encodeURIComponent(plugin.name)}`)
-          plugin.isConfigured = configBlocks.length > 0
-          plugin.isConfiguredDynamicPlatform = plugin.isConfigured && Object.hasOwn(configBlocks[0], 'platform')
+    // Config blocks are attached server-side via /plugins?include=config
+    // (admin only) — we used to issue one /config-editor/plugin/:name call
+    // per installed plugin here, which was an N+1 on every page load.
+    //
+    // Search results come from /plugins/search/:query which doesn't attach
+    // configs, so for any installed plugin that arrives without one we look
+    // it up in the installed-plugins cache (already warm during normal use).
+    const needsCacheLookup = plugins.some(p => p.installedVersion && p.config === undefined)
+    const externalsFeatureEnabled = this.$settings.isFeatureEnabled('externalAccessoriesAttribution')
 
-          plugin.recommendChildBridge = plugin.isConfigured
-            && this.$settings.env.recommendChildBridges
-            && !['homebridge', 'homebridge-config-ui-x'].includes(plugin.name)
+    const [cachedConfigList, pairings] = await Promise.all([
+      needsCacheLookup ? this.$pluginsCache.get() : Promise.resolve(null),
+      externalsFeatureEnabled ? this.$pairingsCache.get<any[]>().catch(() => []) : Promise.resolve([]),
+    ])
 
-          plugin.hasChildBridges = plugin.isConfigured && configBlocks.some(x => x._bridge && x._bridge.username)
+    const cachedConfigByName = cachedConfigList
+      ? new Map(cachedConfigList.map(p => [p.name, p.config ?? []]))
+      : null
 
-          const pluginChildBridges = this.getPluginChildBridges(plugin)
+    const externalPluginNames = new Set<string>()
+    for (const pairing of pairings ?? []) {
+      if (typeof pairing?._plugin === 'string' && (pairing._isExternal === true || pairing._matterOnly === true)) {
+        externalPluginNames.add(pairing._plugin)
+      }
+    }
 
-          // Check for unpaired HAP bridges OR unpaired Matter bridges that are NOT hidden
-          plugin.hasChildBridgesUnpaired = pluginChildBridges.some((x) => {
-            const hasUnpairedHap = x.paired === false && !this.isBridgeAlertHidden(x.username, 'hap')
-            const hasUnpairedMatter = x.matterConfig && x.matterCommissioned === false && !this.isBridgeAlertHidden(x.username, 'matter')
+    for (const plugin of plugins) {
+      if (!plugin.installedVersion) {
+        continue
+      }
 
-            return hasUnpairedHap || hasUnpairedMatter
-          })
+      try {
+        const configBlocks = plugin.config ?? cachedConfigByName?.get(plugin.name) ?? []
+        plugin.isConfigured = configBlocks.length > 0
+        plugin.isConfiguredDynamicPlatform = plugin.isConfigured && Object.hasOwn(configBlocks[0], 'platform')
 
-          if (this.$settings.env.plugins?.hideUpdatesFor?.includes(plugin.name)) {
-            plugin.updateAvailable = false
-          }
-        } catch (error) {
-          console.error(`Failed to load config for ${plugin.name}:`, error)
+        plugin.recommendChildBridge = plugin.isConfigured
+          && this.$settings.env.recommendChildBridges
+          && !['homebridge', 'homebridge-config-ui-x'].includes(plugin.name)
+          && !this.$settings.env.plugins?.hideChildBridgeSetupFor?.includes(plugin.name)
 
-          // May not be technically correct, but if we can't load the config, assume it is configured
-          plugin.isConfigured = true
-          plugin.hasChildBridges = true
+        plugin.hasChildBridges = plugin.isConfigured && configBlocks.some(x => x._bridge && x._bridge.username)
+        plugin.hasExternalAccessories = externalsFeatureEnabled && externalPluginNames.has(plugin.name)
+
+        const pluginChildBridges = this.getPluginChildBridges(plugin)
+
+        // Check for unpaired HAP bridges OR unpaired Matter bridges that are NOT hidden
+        plugin.hasChildBridgesUnpaired = pluginChildBridges.some((x) => {
+          const hasUnpairedHap = x.paired === false && !this.isBridgeAlertHidden(x.username, 'hap')
+          const hasUnpairedMatter = x.matterConfig && x.matterCommissioned === false && !this.isBridgeAlertHidden(x.username, 'matter')
+
+          return hasUnpairedHap || hasUnpairedMatter
+        })
+
+        if (this.$settings.env.plugins?.hideUpdatesFor?.includes(plugin.name)) {
+          plugin.updateAvailable = false
         }
-      }),
-    )
+      } catch (error) {
+        console.error(`Failed to derive metadata for ${plugin.name}:`, error)
+
+        // If something goes wrong, assume it is configured — same fallback
+        // the previous per-plugin fetch used.
+        plugin.isConfigured = true
+        plugin.hasChildBridges = true
+        plugin.hasExternalAccessories = false
+      }
+    }
   }
 
   private getChildBridgeMetadata(): void {

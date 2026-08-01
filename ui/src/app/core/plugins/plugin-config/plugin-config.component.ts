@@ -1,4 +1,4 @@
-import type { PluginConfigBlock } from '@/app/core/plugins/manage-plugins.interfaces'
+import type { ChildBridge, PluginConfigBlock } from '@/app/core/plugins/manage-plugins.interfaces'
 
 import { ChangeDetectionStrategy, Component, inject, OnInit, signal } from '@angular/core'
 import {
@@ -12,13 +12,12 @@ import {
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap/modal'
 import { NgbTooltip } from '@ng-bootstrap/ng-bootstrap/tooltip'
 import { TranslatePipe, TranslateService } from '@ngx-translate/core'
-import { NgxMdModule } from 'ngx-md'
 import { ToastrService } from 'ngx-toastr'
 import { v4 as uuid } from 'uuid'
 
 import { ApiService } from '@/app/core/communication/api.service'
+import { MarkdownComponent } from '@/app/core/components/markdown/markdown.component'
 import { SchemaFormComponent } from '@/app/core/components/schema-form/schema-form.component'
-import { PluginsMarkdownDirective } from '@/app/core/directives/plugins.markdown.directive'
 import { PLUGIN_MODAL_DATA } from '@/app/core/modal-data-tokens'
 import { InterpolateMdPipe } from '@/app/core/pipes/interpolate-md.pipe'
 import { HomebridgeDeconzComponent } from '@/app/core/plugins/custom-plugins/homebridge-deconz/homebridge-deconz.component'
@@ -30,8 +29,7 @@ import { ChildBridgesService } from '@/app/core/utilities/child-bridges.service'
 @Component({
   selector: 'app-plugin-config',
   imports: [
-    NgxMdModule,
-    PluginsMarkdownDirective,
+    MarkdownComponent,
     NgbAccordionDirective,
     NgbAccordionItem,
     NgbAccordionHeader,
@@ -64,6 +62,7 @@ export class PluginConfigComponent implements OnInit {
   // Public properties for component use
   public plugin = this.modalData.plugin
   public schema = this.modalData.schema
+  private editorContext = this.modalData.editorContext
 
   // Signals
   public readonly pluginConfig = signal<PluginConfigBlock[]>([])
@@ -108,7 +107,11 @@ export class PluginConfigComponent implements OnInit {
     }
 
     try {
-      const newConfig = await this.$api.post(`/config-editor/plugin/${encodeURIComponent(plugin.name)}`, configBlocks)
+      const response = await this.$api.post<{ config: any[], affectedBridges: ChildBridge[] }>(
+        `/config-editor/plugin/${encodeURIComponent(plugin.name)}?include=restart-info`,
+        configBlocks,
+      )
+      const newConfig = response.config
       this.saveInProgress.set(false)
       if (plugin.name === 'homebridge-config-ui-x') {
         // Reload app settings if the config was changed for Homebridge UI
@@ -124,9 +127,11 @@ export class PluginConfigComponent implements OnInit {
         }
       }
 
-      // This will show the child bridge restart modal if needed, otherwise the full restart homebridge modal
+      // This will show the child bridge restart modal if needed, otherwise the full restart homebridge modal.
+      // Phase 7: affected bridges arrive inline on the save response so we
+      // skip the follow-up /status/homebridge/child-bridges fetch.
       this.$activeModal.close()
-      await this.$cb.openCorrectRestartModalForPlugin(plugin.name)
+      this.$cb.openCorrectRestartModalWithBridges(response.affectedBridges)
     } catch (error) {
       console.error(error)
       this.$toastr.error(this.$translate.instant('config.failed_to_save_config'), this.$translate.instant('toast.title_error'))
@@ -201,7 +206,8 @@ export class PluginConfigComponent implements OnInit {
     }
 
     try {
-      const pluginConfig = await this.$api.get(`/config-editor/plugin/${encodeURIComponent(plugin.name)}`)
+      const pluginConfig: any[] = this.editorContext?.config
+        ?? await this.$api.get(`/config-editor/plugin/${encodeURIComponent(plugin.name)}`)
       const configBlocks = pluginConfig.map((block: Record<string, unknown>) => ({
         __uuid__: uuid(),
         name: block.name || schema.pluginAlias,
